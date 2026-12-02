@@ -84,7 +84,9 @@ func (r *DomainWriteController) writeDomain(ctx context.Context, domain *types.D
 	crd.Name = name
 
 	status := crd.Status
+	labels := crd.Labels
 	result, err := controllerutil.CreateOrPatch(ctx, r.Client, crd, func() error {
+		crd.Labels = labels
 		crd.Status = status
 		return nil
 	})
@@ -116,6 +118,12 @@ func (r *DomainWriteController) markDeleted(ctx context.Context, domain *types.D
 			return nil // already gone
 		}
 		return err
+	}
+
+	labelPatch := client.MergeFrom(crd.DeepCopy())
+	crd.Labels = v1alpha1.DomainToLibvirtDomain(domain).Labels
+	if err := r.Patch(ctx, crd, labelPatch); err != nil {
+		return fmt.Errorf("patch domain CRD labels after delete: %w", err)
 	}
 
 	statusPatch := client.MergeFrom(crd.DeepCopy())
