@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/api/v1alpha1"
+	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/crdmeta"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/types"
 )
 
@@ -162,6 +163,9 @@ func TestDomainWrite_Create(t *testing.T) {
 	if crd.Status.State != "running" {
 		t.Errorf("status.state = %q, want running", crd.Status.State)
 	}
+	if crd.Labels[crdmeta.LabelState()] != "running" {
+		t.Errorf("state label = %q, want running", crd.Labels[crdmeta.LabelState()])
+	}
 	if crd.Status.Name != "vm-create" {
 		t.Errorf("status.name = %q, want vm-create", crd.Status.Name)
 	}
@@ -176,6 +180,7 @@ func TestDomainWrite_Update(t *testing.T) {
 	store := newFakeKnownStore()
 	domain := domainFixture("aaaabbbb-cccc-dddd-eeee-222222222222", "vm-update")
 	existing := crdWithUID(domain, "test-uid-bbbb")
+	delete(existing.Labels, crdmeta.LabelState()) // simulate an object created before the state label existed
 	c := buildClient(existing)
 	if err := c.Status().Update(context.Background(), existing); err != nil {
 		t.Fatalf("seed status: %v", err)
@@ -192,6 +197,9 @@ func TestDomainWrite_Update(t *testing.T) {
 	crd := getCRD(t, c, "test-host-aaaabbbb-cccc-dddd-eeee-222222222222")
 	if crd.Status.State != "shutoff" {
 		t.Errorf("status.state = %q, want shutoff", crd.Status.State)
+	}
+	if crd.Labels[crdmeta.LabelState()] != "shutoff" {
+		t.Errorf("state label = %q, want shutoff", crd.Labels[crdmeta.LabelState()])
 	}
 	if uid, ok := store.known["aaaabbbb-cccc-dddd-eeee-222222222222"]; !ok || uid != "test-uid-bbbb" {
 		t.Errorf("SetKnownDomain not called with correct UID after update; known = %v", store.known)
@@ -236,6 +244,9 @@ func TestDomainWrite_GoneMarksDeleted(t *testing.T) {
 	crd := getCRD(t, c, "test-host-aaaabbbb-cccc-dddd-eeee-444444444444")
 	if crd.Status.State != types.StateGone.String() {
 		t.Errorf("status.state = %q, want %q", crd.Status.State, types.StateGone.String())
+	}
+	if crd.Labels[crdmeta.LabelState()] != types.StateGone.String() {
+		t.Errorf("state label = %q, want %q", crd.Labels[crdmeta.LabelState()], types.StateGone.String())
 	}
 	if crd.Status.DeletedAt == "" {
 		t.Error("status.deletedAt should be set on a gone domain")
