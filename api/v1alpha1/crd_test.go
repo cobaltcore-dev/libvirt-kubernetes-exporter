@@ -261,11 +261,58 @@ func TestObservationRecordConversion(t *testing.T) {
 	if rec.Src != "event" {
 		t.Errorf("expected Src event, got %s", rec.Src)
 	}
+	if rec.Step != string(types.StepPost) {
+		t.Errorf("expected Step post, got %s", rec.Step)
+	}
 	if rec.Queried == "" {
 		t.Error("expected Queried to be formatted")
 	}
 	if rec.PrevQueried == "" {
 		t.Error("expected PrevQueried to be formatted")
+	}
+}
+
+func TestInitialObservationRecordAnchorsPreviousTimestamp(t *testing.T) {
+	now := time.Now()
+
+	var state types.ObservedValue[types.LibvirtState]
+	state.Update(types.StateRunning, now, now, types.SourcePoll)
+	stateRec := observedValueToRecord(state)
+
+	if stateRec.PrevValue != types.StateUnknown.String() {
+		t.Errorf("initial state prevValue = %q, want %q", stateRec.PrevValue, types.StateUnknown.String())
+	}
+	if stateRec.Step != string(types.StepPre) {
+		t.Errorf("initial state step = %q, want %q", stateRec.Step, types.StepPre)
+	}
+	if stateRec.PrevSrc != string(types.SourcePoll) {
+		t.Errorf("initial state prevSrc = %q, want %q", stateRec.PrevSrc, types.SourcePoll)
+	}
+	if stateRec.PrevQueried == "" {
+		t.Error("initial state should expose prevQueried as the first query anchor")
+	}
+	if stateRec.PrevObserved == "" {
+		t.Error("initial state should expose prevObserved as the first observation anchor")
+	}
+
+	var xmlHash types.ObservedValue[string]
+	xmlHash.Update("hash-v1", now, now, types.SourcePoll)
+	xmlRec := observedValueToRecordString(xmlHash)
+
+	if xmlRec.PrevValue != string(types.SourceUnknown) {
+		t.Errorf("initial xmlHash prevValue = %q, want %q", xmlRec.PrevValue, string(types.SourceUnknown))
+	}
+	if xmlRec.Step != string(types.StepPre) {
+		t.Errorf("initial xmlHash step = %q, want %q", xmlRec.Step, types.StepPre)
+	}
+	if xmlRec.PrevSrc != string(types.SourcePoll) {
+		t.Errorf("initial xmlHash prevSrc = %q, want %q", xmlRec.PrevSrc, types.SourcePoll)
+	}
+	if xmlRec.PrevQueried == "" {
+		t.Error("initial xmlHash should expose prevQueried as the first query anchor")
+	}
+	if xmlRec.PrevObserved == "" {
+		t.Error("initial xmlHash should expose prevObserved as the first observation anchor")
 	}
 }
 

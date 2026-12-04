@@ -36,6 +36,12 @@ config:
   heartbeatWriteRate: 20
   # Domain write controller parallelism
   domainWriteWorkers: 16
+  # Diagnostic raw libvirt event bridge. When enabled, the operator writes
+  # libvirt domain events as Kubernetes Event resources for dashboard/debug use.
+  # TODO: switch back to false after the current dev rollout/debugging session.
+  rawLibvirtEventsEnabled: true
+  rawLibvirtEventsNamespace: ""
+  rawLibvirtEventsMaxNoteBytes: 8192
   # Tracing
   tracingEnabled: false
   tracingDir: "./traces"

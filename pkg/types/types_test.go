@@ -24,8 +24,20 @@ func TestObservedValueUpdate(t *testing.T) {
 	if v.Src != SourcePoll {
 		t.Errorf("expected SourcePoll, got %v", v.Src)
 	}
-	if !v.PrevQueried.IsZero() {
-		t.Error("expected PrevQueried to be zero on first update")
+	if v.Step != StepPre {
+		t.Errorf("expected StepPre on first update, got %v", v.Step)
+	}
+	if v.PrevValueKnown {
+		t.Error("expected previous value to be unknown on first update")
+	}
+	if v.PrevSrc != SourcePoll {
+		t.Errorf("expected PrevSrc to anchor first source, got %v", v.PrevSrc)
+	}
+	if v.PrevQueried != t1 {
+		t.Errorf("expected PrevQueried to anchor first query, got %v", v.PrevQueried)
+	}
+	if v.PrevObserved != t2 {
+		t.Errorf("expected PrevObserved to anchor first observation, got %v", v.PrevObserved)
 	}
 
 	// Second update - should rotate values
@@ -45,8 +57,111 @@ func TestObservedValueUpdate(t *testing.T) {
 	if v.PrevQueried != t1 {
 		t.Errorf("expected PrevQueried to be t1, got %v", v.PrevQueried)
 	}
+	if v.PrevObserved != t2 {
+		t.Errorf("expected PrevObserved to be t2, got %v", v.PrevObserved)
+	}
+	if v.Step != StepPost {
+		t.Errorf("expected StepPost after value change, got %v", v.Step)
+	}
 	if v.Src != SourceEvent {
 		t.Errorf("expected SourceEvent, got %v", v.Src)
+	}
+}
+
+func TestObservedValueSameValueExtendsCurrentWindow(t *testing.T) {
+	var v ObservedValue[LibvirtState]
+
+	t1 := time.Now()
+	t2 := t1.Add(10 * time.Millisecond)
+	v.Update(StateRunning, t1, t2, SourcePoll)
+
+	t3 := t2.Add(10 * time.Second)
+	t4 := t3.Add(10 * time.Millisecond)
+	v.Update(StateRunning, t3, t4, SourcePoll)
+
+	if v.Step != StepPre {
+		t.Fatalf("same value before any transition should remain StepPre, got %v", v.Step)
+	}
+	if v.PrevSrc != SourcePoll {
+		t.Fatalf("same value before any transition should keep first source anchor, got %v", v.PrevSrc)
+	}
+	if v.PrevQueried != t1 {
+		t.Fatalf("same value before any transition should keep first query anchor, got %v want %v", v.PrevQueried, t1)
+	}
+	if v.PrevObserved != t2 {
+		t.Fatalf("same value before any transition should keep first observation anchor, got %v want %v", v.PrevObserved, t2)
+	}
+	if v.Observed != t4 {
+		t.Fatalf("same value should refresh Observed to latest sample, got %v want %v", v.Observed, t4)
+	}
+
+	t5 := t4.Add(10 * time.Second)
+	t6 := t5.Add(10 * time.Millisecond)
+	v.Update(StatePaused, t5, t6, SourcePoll)
+
+	if v.PrevValue != StateRunning {
+		t.Fatalf("changed value should rotate previous distinct value, got %v", v.PrevValue)
+	}
+	if v.PrevObserved != t2 {
+		t.Fatalf("changed value should keep previous value's window start as PrevObserved, got %v want %v", v.PrevObserved, t2)
+	}
+	if v.Step != StepPost {
+		t.Fatalf("changed value should emit StepPost, got %v", v.Step)
+	}
+
+	t7 := t6.Add(10 * time.Second)
+	t8 := t7.Add(10 * time.Millisecond)
+	v.Update(StatePaused, t7, t8, SourcePoll)
+
+	if v.PrevValue != StateRunning {
+		t.Fatalf("same value after transition should preserve previous distinct value, got %v", v.PrevValue)
+	}
+	if v.PrevObserved != t6 {
+		t.Fatalf("same value after transition should move PrevObserved to current slot start, got %v want %v", v.PrevObserved, t6)
+	}
+	if v.PrevQueried != t5 {
+		t.Fatalf("same value after transition should move PrevQueried to current slot start, got %v want %v", v.PrevQueried, t5)
+	}
+	if v.Step != StepPre {
+		t.Fatalf("same value after transition should convert to StepPre, got %v", v.Step)
+	}
+	if v.Value == v.PrevValue {
+		t.Fatalf("current and previous distinct values should differ, both are %v", v.Value)
+	}
+	if v.Observed != t8 {
+		t.Fatalf("same value after transition should refresh Observed to latest sample, got %v want %v", v.Observed, t8)
+	}
+}
+
+func TestObservedValueConsecutiveChangesUseCurrentPointAsPreviousWindowStart(t *testing.T) {
+	var v ObservedValue[LibvirtState]
+
+	t1 := time.Now()
+	t2 := t1.Add(10 * time.Millisecond)
+	v.Update(StateRunning, t1, t2, SourcePoll)
+
+	t3 := t2.Add(10 * time.Second)
+	t4 := t3.Add(10 * time.Millisecond)
+	v.Update(StatePaused, t3, t4, SourceEvent)
+
+	t5 := t4.Add(500 * time.Millisecond)
+	t6 := t5.Add(10 * time.Millisecond)
+	v.Update(StateShutoff, t5, t6, SourceEvent)
+
+	if v.Step != StepPost {
+		t.Fatalf("consecutive change should emit StepPost, got %v", v.Step)
+	}
+	if v.PrevValue != StatePaused {
+		t.Fatalf("consecutive change should close paused window, got prevValue %v", v.PrevValue)
+	}
+	if v.PrevQueried != t3 {
+		t.Fatalf("paused window should start at the previous current query, got %v want %v", v.PrevQueried, t3)
+	}
+	if v.PrevObserved != t4 {
+		t.Fatalf("paused window should start at the previous current observation, got %v want %v", v.PrevObserved, t4)
+	}
+	if v.PrevSrc != SourceEvent {
+		t.Fatalf("paused window should keep its establishing source, got %v", v.PrevSrc)
 	}
 }
 

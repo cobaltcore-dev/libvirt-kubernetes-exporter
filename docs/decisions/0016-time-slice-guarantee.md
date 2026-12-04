@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 cobaltcore-dev contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# 0016 — Time-slice guarantee: `q`/`t` samples and `t0→q1` constant-state windows
+# 0016 — Time-slice guarantee: `q`/`t` samples and stepped constant-state windows
 
 Status: accepted · Date: 2026-08 · Provenance: reconstructed post-hoc on
 2026-08-14 from artifacts + recollection; the derivation below is the author's
@@ -19,22 +19,25 @@ That promise has to survive the fact that we learn state two different ways — 
 *sampling* (polling) and by *transitions* (events) — and we want to treat both in
 one representation rather than bolt on special cases.
 
-The derivation follows almost mechanically once framed. A single observation of a value is
-really a query with two instants: `q` when we asked and `t` when we got the
-answer ([[0015-observedvalue-one-level-history]] carries exactly these). In an
-idealised world where we received *every* transition, consecutive observations
-would carve the timeline into intervals over which the value is constant. So with
-the previous observation's `(q0, t0)` and the current one's `(q1, t1)`, the value
-is guaranteed constant across `t0 → q1`: we had the answer at `t0` and had not yet
-re-queried at `q1`. Events, having no explicit query, collapse to `q = t` at the
-event instant. (The fields were later renamed to `queried`/`observed`.)
+The derivation follows almost mechanically once framed. A single observation of a
+value is really a query with two instants: `q` when we asked and `t` when we got
+the answer ([[0015-observedvalue-one-level-history]] carries exactly these). In
+an idealised world where we received *every* transition, consecutive observations
+would carve the timeline into intervals over which a value is constant. The
+subtlety is which value owns the interval when the current observation is itself
+a transition: before a transition is followed by a same-value observation, the
+closed interval belongs to the value just transitioned out of. Events, having no
+explicit query, collapse to `q = t` at the event instant. (The fields were later
+renamed to `queried`/`observed`.)
 
 ## Decision
 
-Track, per observed value, the previous and current query/response instants and
-expose the **guaranteed constant-state window as `t0 → q1`** (`prevObserved →
-queried`). For event-sourced values, `q = t` at the event time, unifying samples
-and transitions under the same window arithmetic.
+Track, per observed value, the left and right query/response instants and expose
+which side of a step function owns the window. `step: pre` means the current
+`value` owns `prevObserved → observed`. `step: post` means `prevValue` owns
+`prevObserved → queried`, while the new `value` is valid at `observed`. For
+event-sourced values, `queried = observed` at the event time, unifying samples and
+transitions under the same window arithmetic.
 
 ## Consequences
 
@@ -45,8 +48,25 @@ model keeps the record regular and avoids two code paths. The guarantee is
 explicitly **not watertight**: it is a sampling approximation (a change *and*
 change-back inside a poll gap is invisible, and event leakiness widens the real
 uncertainty), so it must be read as "constant as far as we could tell," not a
-proof. This honesty is the whole point — outside `t0 → q1` the state is `unknown`,
-which is why extended states exist ([[0019-extended-states-and-retention]]).
+proof. This honesty is the whole point — outside the explicitly attributed step
+window the state is `unknown`, which is why extended states exist
+([[0019-extended-states-and-retention]]).
+
+### 2026-12 clarification: no-change samples extend the window
+
+For a tracked field, a no-change sample updates the current observation time and
+keeps/turns the record into `step: pre`; it does not rotate `prevValue`. As long
+as repeated samples keep returning the same value, the exported record reports a
+longer and longer interval over which that value has held, subject to the
+sampling caveats above. A value-changing sample is emitted immediately as
+`step: post`, closing a non-current window for `prevValue` while still exposing
+the new `value` for validation. The first sample has no known previous value and
+therefore emits a zero-width `step: pre` current-value window.
+
+This model assumes distinct observations for actual state changes carry
+monotonically advancing timestamps. If two distinct values arrive with the same
+timestamp, even a `step: post` window can collapse to zero width; the schema does
+not invent time to hide that.
 
 ## Alternatives rejected
 

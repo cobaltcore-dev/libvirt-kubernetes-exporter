@@ -66,6 +66,17 @@ type Config struct {
 	// across different domains, not per-domain concurrency.
 	DomainWriteWorkers int `yaml:"domainWriteWorkers"`
 
+	// RawLibvirtEventsEnabled enables a diagnostic side channel that writes raw
+	// libvirt events as Kubernetes Event resources. This is intentionally separate
+	// from the CRD state pipeline.
+	RawLibvirtEventsEnabled bool `yaml:"rawLibvirtEventsEnabled"`
+	// RawLibvirtEventsNamespace is the namespace where diagnostic Kubernetes Events
+	// are written.
+	RawLibvirtEventsNamespace string `yaml:"rawLibvirtEventsNamespace"`
+	// RawLibvirtEventsMaxNoteBytes caps the raw JSON annotation stored in each
+	// Kubernetes Event. The human Event note remains a short summary.
+	RawLibvirtEventsMaxNoteBytes int `yaml:"rawLibvirtEventsMaxNoteBytes"`
+
 	// Tracing
 	// TracingEnabled enables Chrome trace output.
 	TracingEnabled bool `yaml:"tracingEnabled"`
@@ -84,21 +95,23 @@ func DefaultConfig() *Config {
 		panic("failed to get hostname: " + err.Error())
 	}
 	return &Config{
-		LibvirtSocket:        "/var/run/libvirt/libvirt-sock",
-		PollInterval:         10 * time.Second,
-		Hostname:             hostname,
-		ObservationQueueSize: 100,
-		UpdateQueueSize:      100,
-		DiscardThreshold:     5 * time.Second,
-		DeletedRetention:     5 * time.Minute,
-		PollRate:             5.0,
-		MaxPollRate:          20.0,
-		HeartbeatPeriod:      6,
-		HeartbeatWriteRate:   20.0,
-		DomainWriteWorkers:   16,
-		TracingEnabled:       false,
-		TracingDir:           "./traces",
-		LogLevel:             "info",
+		LibvirtSocket:                "/var/run/libvirt/libvirt-sock",
+		PollInterval:                 10 * time.Second,
+		Hostname:                     hostname,
+		ObservationQueueSize:         100,
+		UpdateQueueSize:              100,
+		DiscardThreshold:             5 * time.Second,
+		DeletedRetention:             5 * time.Minute,
+		PollRate:                     5.0,
+		MaxPollRate:                  20.0,
+		HeartbeatPeriod:              6,
+		HeartbeatWriteRate:           20.0,
+		DomainWriteWorkers:           16,
+		RawLibvirtEventsEnabled:      false,
+		RawLibvirtEventsMaxNoteBytes: 8192,
+		TracingEnabled:               false,
+		TracingDir:                   "./traces",
+		LogLevel:                     "info",
 	}
 }
 
@@ -123,6 +136,9 @@ func (c *Config) ApplyEnv() {
 	}
 	if v := os.Getenv("KUBECONFIG"); v != "" {
 		c.Kubeconfig = v
+	}
+	if v := os.Getenv("POD_NAMESPACE"); v != "" && c.RawLibvirtEventsNamespace == "" {
+		c.RawLibvirtEventsNamespace = v
 	}
 }
 
@@ -150,6 +166,10 @@ func (c *Config) BindFlags(fs *flag.FlagSet) {
 		"Discard poll observation if event arrived within this duration")
 	fs.DurationVar(&c.DeletedRetention, "deleted-retention", c.DeletedRetention,
 		"How long to retain the CRD for a deleted VM (StateGone) before removing it from Kubernetes")
+	fs.BoolVar(&c.RawLibvirtEventsEnabled, "raw-libvirt-events", c.RawLibvirtEventsEnabled,
+		"Write raw libvirt diagnostic events as Kubernetes Events")
+	fs.StringVar(&c.RawLibvirtEventsNamespace, "raw-libvirt-events-namespace", c.RawLibvirtEventsNamespace,
+		"Namespace for raw libvirt Kubernetes Events")
 }
 
 // Validate checks configuration for errors.
@@ -171,6 +191,12 @@ func (c *Config) Validate() error {
 	}
 	if c.UpdateQueueSize < 1 {
 		return errors.New("update-queue-size must be at least 1")
+	}
+	if c.RawLibvirtEventsEnabled && c.RawLibvirtEventsNamespace == "" {
+		return errors.New("raw-libvirt-events-namespace is required when raw libvirt events are enabled")
+	}
+	if c.RawLibvirtEventsMaxNoteBytes < 0 {
+		return errors.New("raw-libvirt-events-max-note-bytes must be non-negative")
 	}
 	return nil
 }

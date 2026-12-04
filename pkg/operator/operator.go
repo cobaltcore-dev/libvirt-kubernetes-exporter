@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -26,6 +27,7 @@ import (
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/internal/controllers"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/internal/logging"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/exporter"
+	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/k8sevents"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/libvirt"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/state"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/types"
@@ -50,10 +52,11 @@ type Operator struct {
 	updateCh      chan types.Update
 	updateEventCh chan ctrlevent.TypedGenericEvent[*types.Update]
 
-	observer *libvirt.Observer
-	tracker  *state.Tracker
-	exporter *exporter.Exporter
-	manager  ctrl.Manager
+	observer  *libvirt.Observer
+	tracker   *state.Tracker
+	exporter  *exporter.Exporter
+	rawEvents *libvirt.RawEventBridge
+	manager   ctrl.Manager
 }
 
 // New creates a new operator with the given configuration.
@@ -99,6 +102,16 @@ func newWithRestConfig(cfg *config.Config, restCfg *rest.Config, skipNameValidat
 		HeartbeatTTL:       heartbeatTTL(cfg),
 		HeartbeatWriteRate: cfg.HeartbeatWriteRate,
 	})
+
+	var rawEvents *libvirt.RawEventBridge
+	if cfg.RawLibvirtEventsEnabled {
+		clientset, err := kubernetes.NewForConfig(restCfg)
+		if err != nil {
+			return nil, fmt.Errorf("create kubernetes client: %w", err)
+		}
+		writer := k8sevents.NewWriter(clientset, cfg.RawLibvirtEventsNamespace, cfg.RawLibvirtEventsMaxNoteBytes)
+		rawEvents = libvirt.NewRawEventBridge(cfg.LibvirtSocket, cfg.LibvirtURI, cfg.Hostname, writer)
+	}
 
 	// To log controller-runtime output via slog, ctrl.SetLogger must be called
 	// before New() so it picks up the configured handler.
@@ -151,6 +164,7 @@ func newWithRestConfig(cfg *config.Config, restCfg *rest.Config, skipNameValidat
 		observer:      observer,
 		tracker:       tracker,
 		exporter:      exp,
+		rawEvents:     rawEvents,
 		manager:       mgr,
 	}, nil
 }
@@ -226,13 +240,23 @@ func (o *Operator) Run(ctx context.Context) error {
 		}
 	})
 
+	if o.rawEvents != nil {
+		wg.Go(func() {
+			if err := o.rawEvents.Run(ctx); err != nil && ctx.Err() == nil {
+				errCh <- fmt.Errorf("raw libvirt events: %w", err)
+			}
+		})
+	}
+
 	wg.Go(func() {
 		if err := o.tracker.Run(ctx, o.obsCh); err != nil && ctx.Err() == nil {
 			errCh <- fmt.Errorf("tracker: %w", err)
 		}
 	})
 
-	// Fan-out: route UpdateHeartbeat to heartbeatCh, all domain updates to updateEventCh.
+	// Fan-out: heartbeat-only updates go to the heartbeat writer; data changes go
+	// to both the data controller and the heartbeat writer so the validation record
+	// reflects transitions immediately, not only at the next no-change heartbeat.
 	heartbeatCh := make(chan types.Update, cap(o.updateCh))
 	wg.Go(func() {
 		for {
@@ -249,7 +273,8 @@ func (o *Operator) Run(ctx context.Context) error {
 					logger.Warn("dropping update with nil domain", "type", upd.Type)
 					continue
 				}
-				if upd.Type == types.UpdateHeartbeat {
+				toDomain, toHeartbeat := routesForUpdate(upd.Type)
+				if toHeartbeat {
 					select {
 					case heartbeatCh <- upd:
 					case <-ctx.Done():
@@ -257,7 +282,8 @@ func (o *Operator) Run(ctx context.Context) error {
 					default:
 						logger.Warn("dropping heartbeat update because heartbeat queue is full", "uuid", upd.Domain.UUID)
 					}
-				} else if o.updateEventCh != nil {
+				}
+				if toDomain && o.updateEventCh != nil {
 					select {
 					case o.updateEventCh <- ctrlevent.TypedGenericEvent[*types.Update]{Object: &upd}:
 					case <-ctx.Done():
@@ -288,6 +314,19 @@ func (o *Operator) Run(ctx context.Context) error {
 	wg.Wait()
 	logger.Info("shutdown complete")
 	return ctx.Err()
+}
+
+func routesForUpdate(updateType types.UpdateType) (toDomain, toHeartbeat bool) {
+	switch updateType {
+	case types.UpdateCreated:
+		return true, false
+	case types.UpdateDataChanged:
+		return true, true
+	case types.UpdateHeartbeat:
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 func heartbeatTTL(cfg *config.Config) time.Duration {

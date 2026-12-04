@@ -1,0 +1,110 @@
+<!--
+SPDX-FileCopyrightText: 2026 cobaltcore-dev contributors
+
+SPDX-License-Identifier: Apache-2.0
+-->
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Libvirt heartbeat timing dashboard</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="app-header">
+    <div>
+      <h1>Libvirt heartbeat timing dashboard</h1>
+      <p>Canvas timing view for <code>LibvirtDomainHeartbeat</code> status records.</p>
+    </div>
+    <div class="connection" title="SSE connection status">
+      <span id="connectionDot" class="dot"></span>
+      <span id="connectionText">disconnected</span>
+    </div>
+  </header>
+
+  <section class="toolbar" aria-label="dashboard controls">
+    <label>
+      Context
+      <input id="contextInput" value="cc-b0-qa-de-1" spellcheck="false">
+    </label>
+    <button id="connectButton">Connect</button>
+    <button id="fakeButton" title="Use generated local events instead of kubectl">Fake data</button>
+
+    <label>
+      Grouping
+      <select id="groupingSelect">
+        <option value="vm-host">VM row → host lanes</option>
+        <option value="host-vm">Host row → VM lanes</option>
+      </select>
+    </label>
+
+    <label>
+      Observation
+      <select id="fieldSelect">
+        <option value="status">status</option>
+        <option value="xmlHash">xmlHash</option>
+      </select>
+    </label>
+
+    <label class="filter">
+      VM filter
+      <input id="filterInput" placeholder="uuid, instance name, nova name" spellcheck="false">
+    </label>
+
+    <label class="checkbox">
+      <input id="followCheckbox" type="checkbox" checked>
+      autoscroll / follow now
+    </label>
+
+    <label class="checkbox">
+      <input id="rawEventsCheckbox" type="checkbox" checked>
+      raw libvirt events
+    </label>
+
+    <button id="fitButton">Fit data</button>
+    <button id="resetButton">Reset zoom</button>
+  </section>
+
+  <section class="statusbar">
+    <span><strong id="eventCount">0</strong> events</span>
+    <span><strong id="rawEventCount">0</strong> raw libvirt events</span>
+    <span><strong id="boxCount">0</strong> boxes</span>
+    <span><strong id="laneCount">0</strong> lanes</span>
+    <span id="rangeText">no data</span>
+    <span id="appVersion"></span>
+    <span class="hint">Wheel: zoom · drag: pan · autoscroll keeps the right edge near current time</span>
+  </section>
+
+  <main class="canvas-shell">
+    <div id="canvasSpacer" aria-hidden="true"></div>
+    <canvas id="timelineCanvas"></canvas>
+    <div id="labelOverlay" aria-hidden="false"></div>
+    <div id="tooltip" class="tooltip" hidden></div>
+  </main>
+
+  <section class="raw-event-panel" aria-label="raw libvirt events">
+    <div id="rawEventPanelResize" class="raw-event-panel-resize" title="Drag to resize raw libvirt events panel"></div>
+    <div class="raw-event-panel-header">
+      <strong>Raw libvirt events</strong>
+      <span>diagnostic Kubernetes Events emitted by the raw libvirt event bridge</span>
+    </div>
+    <div id="rawEventColumns" class="raw-event-columns" aria-hidden="true">
+      <span>time</span>
+      <span class="raw-column-resize-handle" data-column="time" title="Drag to resize time column. Double-click to fit content."></span>
+      <span>host</span>
+      <span class="raw-column-resize-handle" data-column="host" title="Drag to resize host column. Double-click to fit content."></span>
+      <span>event</span>
+      <span class="raw-column-resize-handle" data-column="event" title="Drag to resize event column. Double-click to fit content."></span>
+      <span>domain</span>
+      <span class="raw-column-resize-handle" data-column="domain" title="Drag to resize domain column. Double-click to fit content."></span>
+      <span>summary</span>
+    </div>
+    <div id="rawEventLog" class="raw-event-log"></div>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+</html>

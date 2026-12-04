@@ -52,6 +52,15 @@ consumer-side verification pattern (compare data hash against the heartbeat's
 later push the data CRDs toward a controller-style watch
 ([[0020-fifo-congestion-queue]], [[0021-optimistic-k8s-writes]]).
 
+### 2026-12 clarification: data changes also refresh heartbeat
+
+The heartbeat is the small validation record for the data CRD, not merely a
+periodic liveness tick. A data change therefore updates both paths: the slow data
+CRD is written because its content changed, and the heartbeat CRD is refreshed
+immediately so `status.status` and `status.xmlHash` expose the same transition
+without waiting for the next no-change heartbeat period. Periodic heartbeat
+updates are only the no-change case that extends the current time box.
+
 ## Alternatives rejected
 
 - **One CRD per VM carrying everything.** Either bloats every heartbeat with the

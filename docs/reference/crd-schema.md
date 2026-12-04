@@ -130,7 +130,9 @@ A representative `LibvirtDomainHeartbeat` object as the operator writes it today
       "queried": "2026-08-15T12:00:01.000000Z",
       "observed": "2026-08-15T12:00:01.123456Z",
       "src": "poll",
+      "step": "pre",
       "prevValue": "paused",
+      "prevSrc": "poll",
       "prevQueried": "2026-08-15T11:59:51.000000Z",
       "prevObserved": "2026-08-15T11:59:51.100000Z"
     },
@@ -138,7 +140,12 @@ A representative `LibvirtDomainHeartbeat` object as the operator writes it today
       "value": "a1b2c3d4",
       "queried": "2026-08-15T12:00:01.000000Z",
       "observed": "2026-08-15T12:00:01.123456Z",
-      "src": "poll"
+      "src": "poll",
+      "step": "pre",
+      "prevValue": "unknown",
+      "prevSrc": "poll",
+      "prevQueried": "2026-08-15T12:00:01.000000Z",
+      "prevObserved": "2026-08-15T12:00:01.123456Z"
     }
   }
 }
@@ -160,10 +167,20 @@ The JSON shape carrying one value plus its timing and one level of history
 [ADR 0016](../decisions/0016-time-slice-guarantee.md)):
 
 `value` (string), `queried` (string), `observed` (string), `src` (string:
-`poll`/`event`/`startup`/`unknown`), and — only when a previous observation
-exists — `prevValue`, `prevQueried`, `prevObserved` (all omitempty). Timestamps
-are RFC3339Micro. The guaranteed constant-state window is `prevObserved → queried`
-(`t0 → q1`).
+`poll`/`event`/`startup`/`unknown`), `step` (`pre`/`post`), plus one previous
+boundary: `prevValue`, `prevSrc`, `prevQueried`, `prevObserved` (all omitempty in
+the CRD schema). Timestamps are RFC3339Micro.
+
+`step` selects the window interpretation:
+
+- `pre`: `value` is valid from `prevObserved` to `observed`; `prevValue` was
+  valid until `prevQueried`.
+- `post`: `prevValue` is valid from `prevObserved` to `queried`; `value` is the
+  current value established at `observed`.
+
+On the first observation there is no known previous value, so the CRD projection
+reports `prevValue: "unknown"`, `step: "pre"`, and anchors `prevQueried`,
+`prevObserved`, and `prevSrc` to the first known sample.
 
 ## `LibvirtState` values (`pkg/types/domain.go`)
 
