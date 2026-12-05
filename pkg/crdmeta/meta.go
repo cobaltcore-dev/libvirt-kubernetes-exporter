@@ -70,6 +70,7 @@ func APIVersion() string { return Group + "/" + Version }
 func LabelHost() string        { return LabelPrefix + "/host" }
 func LabelUUID() string        { return LabelPrefix + "/uuid" }
 func LabelName() string        { return LabelPrefix + "/name" }
+func LabelState() string       { return LabelPrefix + "/state" }
 func LabelNovaName() string    { return LabelPrefix + "/nova-name" }
 func LabelNovaFlavor() string  { return LabelPrefix + "/nova-flavor" }
 func LabelNovaProject() string { return LabelPrefix + "/nova-project" }

@@ -140,6 +140,9 @@ func (e *Exporter) RunHeartbeats(ctx context.Context, heartbeatCh <-chan types.U
 				continue
 			}
 			if err := e.createOrUpdateHeartbeat(ctx, update.Domain); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				logger.Error("heartbeat write failed", "uuid", update.Domain.UUID, "err", err)
 			}
 		}
