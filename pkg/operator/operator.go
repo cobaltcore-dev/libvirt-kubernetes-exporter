@@ -232,7 +232,9 @@ func (o *Operator) Run(ctx context.Context) error {
 		}
 	})
 
-	// Fan-out: route UpdateHeartbeat to heartbeatCh, all domain updates to updateEventCh.
+	// Fan-out: heartbeat-only updates go to the heartbeat writer; data changes go
+	// to both the data controller and the heartbeat writer so the validation record
+	// reflects transitions immediately, not only at the next no-change heartbeat.
 	heartbeatCh := make(chan types.Update, cap(o.updateCh))
 	wg.Go(func() {
 		for {
@@ -249,7 +251,8 @@ func (o *Operator) Run(ctx context.Context) error {
 					logger.Warn("dropping update with nil domain", "type", upd.Type)
 					continue
 				}
-				if upd.Type == types.UpdateHeartbeat {
+				toDomain, toHeartbeat := routesForUpdate(upd.Type)
+				if toHeartbeat {
 					select {
 					case heartbeatCh <- upd:
 					case <-ctx.Done():
@@ -257,7 +260,8 @@ func (o *Operator) Run(ctx context.Context) error {
 					default:
 						logger.Warn("dropping heartbeat update because heartbeat queue is full", "uuid", upd.Domain.UUID)
 					}
-				} else if o.updateEventCh != nil {
+				}
+				if toDomain && o.updateEventCh != nil {
 					select {
 					case o.updateEventCh <- ctrlevent.TypedGenericEvent[*types.Update]{Object: &upd}:
 					case <-ctx.Done():
@@ -288,6 +292,19 @@ func (o *Operator) Run(ctx context.Context) error {
 	wg.Wait()
 	logger.Info("shutdown complete")
 	return ctx.Err()
+}
+
+func routesForUpdate(updateType types.UpdateType) (toDomain, toHeartbeat bool) {
+	switch updateType {
+	case types.UpdateCreated:
+		return true, false
+	case types.UpdateDataChanged:
+		return true, true
+	case types.UpdateHeartbeat:
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 func heartbeatTTL(cfg *config.Config) time.Duration {
