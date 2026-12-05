@@ -8,8 +8,52 @@ import (
 	"testing"
 	"time"
 
+	golibvirt "github.com/digitalocean/go-libvirt"
+
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/types"
 )
+
+func TestLifecycleEventStateStartedMigratedIsPaused(t *testing.T) {
+	state, deleted := lifecycleEventState(
+		int32(golibvirt.DomainEventStarted),
+		int32(golibvirt.DomainEventStartedMigrated),
+	)
+
+	if deleted {
+		t.Fatal("Started Migrated should not be a delete observation")
+	}
+	if state != types.StatePaused {
+		t.Fatalf("Started Migrated state = %s, want %s", state, types.StatePaused)
+	}
+}
+
+func TestLifecycleEventStateStartedBootedIsRunning(t *testing.T) {
+	state, deleted := lifecycleEventState(
+		int32(golibvirt.DomainEventStarted),
+		int32(golibvirt.DomainEventStartedBooted),
+	)
+
+	if deleted {
+		t.Fatal("Started Booted should not be a delete observation")
+	}
+	if state != types.StateRunning {
+		t.Fatalf("Started Booted state = %s, want %s", state, types.StateRunning)
+	}
+}
+
+func TestLifecycleEventStateResumedMigratedIsRunning(t *testing.T) {
+	state, deleted := lifecycleEventState(
+		int32(golibvirt.DomainEventResumed),
+		int32(golibvirt.DomainEventResumedMigrated),
+	)
+
+	if deleted {
+		t.Fatal("Resumed Migrated should not be a delete observation")
+	}
+	if state != types.StateRunning {
+		t.Fatalf("Resumed Migrated state = %s, want %s", state, types.StateRunning)
+	}
+}
 
 func TestDetectMissing(t *testing.T) {
 	obsCh := make(chan types.Observation, 10)
