@@ -24,5 +24,8 @@ data:
     heartbeatPeriod: {{ .Values.config.heartbeatPeriod }}
     heartbeatWriteRate: {{ .Values.config.heartbeatWriteRate }}
     domainWriteWorkers: {{ .Values.config.domainWriteWorkers }}
+    rawLibvirtEventsEnabled: {{ .Values.config.rawLibvirtEventsEnabled }}
+    rawLibvirtEventsNamespace: {{ default .Release.Namespace .Values.config.rawLibvirtEventsNamespace | quote }}
+    rawLibvirtEventsMaxNoteBytes: {{ .Values.config.rawLibvirtEventsMaxNoteBytes }}
     tracingEnabled: {{ .Values.config.tracingEnabled }}
     tracingDir: {{ .Values.config.tracingDir | quote }}
