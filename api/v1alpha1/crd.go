@@ -163,11 +163,12 @@ type ObservationRecord struct {
 	Value        string `json:"value"`                  // current observed value
 	Queried      string `json:"queried"`                // when the libvirt API was called
 	Observed     string `json:"observed"`               // when the value was first seen (may differ from queried for events)
-	Src          string `json:"src"`                    // observation source: "poll" or "event"
+	Src          string `json:"src"`                    // observation source: "poll", "event", "startup", or "unknown"
+	Step         string `json:"step"`                   // step interpolation: "pre" means value owns prevObserved→observed; "post" means prevValue owns prevObserved→queried
 	PrevValue    string `json:"prevValue,omitempty"`    // value before the last change
-	PrevSrc      string `json:"prevSrc,omitempty"`      // source of the previous observation
-	PrevQueried  string `json:"prevQueried,omitempty"`  // queried timestamp of the previous observation
-	PrevObserved string `json:"prevObserved,omitempty"` // observed timestamp of the previous observation
+	PrevSrc      string `json:"prevSrc,omitempty"`      // source at the left edge of the step window
+	PrevQueried  string `json:"prevQueried,omitempty"`  // queried timestamp at the left edge of the step window
+	PrevObserved string `json:"prevObserved,omitempty"` // observed timestamp at the left edge of the step window
 }
 
 // +kubebuilder:object:root=true
@@ -301,9 +302,14 @@ func observedValueToRecord(v types.ObservedValue[types.LibvirtState]) Observatio
 		Queried:  v.Queried.Format(metav1.RFC3339Micro),
 		Observed: v.Observed.Format(metav1.RFC3339Micro),
 		Src:      string(v.Src),
+		Step:     observationStep(v.Step),
 	}
 	if !v.PrevQueried.IsZero() {
-		rec.PrevValue = v.PrevValue.String()
+		if !v.PrevValueKnown {
+			rec.PrevValue = types.StateUnknown.String()
+		} else {
+			rec.PrevValue = v.PrevValue.String()
+		}
 		rec.PrevSrc = string(v.PrevSrc)
 		rec.PrevQueried = v.PrevQueried.Format(metav1.RFC3339Micro)
 		rec.PrevObserved = v.PrevObserved.Format(metav1.RFC3339Micro)
@@ -332,14 +338,26 @@ func observedValueToRecordString(v types.ObservedValue[string]) ObservationRecor
 		Queried:  v.Queried.Format(metav1.RFC3339Micro),
 		Observed: v.Observed.Format(metav1.RFC3339Micro),
 		Src:      string(v.Src),
+		Step:     observationStep(v.Step),
 	}
 	if !v.PrevQueried.IsZero() {
-		rec.PrevValue = v.PrevValue
+		if !v.PrevValueKnown {
+			rec.PrevValue = string(types.SourceUnknown)
+		} else {
+			rec.PrevValue = v.PrevValue
+		}
 		rec.PrevSrc = string(v.PrevSrc)
 		rec.PrevQueried = v.PrevQueried.Format(metav1.RFC3339Micro)
 		rec.PrevObserved = v.PrevObserved.Format(metav1.RFC3339Micro)
 	}
 	return rec
+}
+
+func observationStep(step types.ObservationStep) string {
+	if step == "" {
+		return string(types.StepPre)
+	}
+	return string(step)
 }
 
 func migrationStatusToAPI(m *types.MigrationStatus) *MigrationStatus {
