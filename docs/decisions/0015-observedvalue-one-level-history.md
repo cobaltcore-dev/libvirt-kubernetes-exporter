@@ -25,9 +25,10 @@ history lives in logs and downstream systems.
 ## Decision
 
 Represent each tracked field as a generic `ObservedValue[T]` carrying `value`,
-`queried`, `observed`, `src`, and exactly one level of history: `prevValue`,
-`prevQueried`, `prevObserved`. Crucially `prevValue` is a plain `T`, not a pointer
-or a list — so there is exactly one previous value, never a growing chain.
+`queried`, `observed`, `src`, `step`, and exactly one level of history:
+`prevValue`, `prevSrc`, `prevQueried`, `prevObserved`. Crucially `prevValue` is a
+plain `T`, not a pointer or a list — so there is exactly one previous value,
+never a growing chain.
 
 ## Consequences
 
@@ -38,6 +39,29 @@ unbounded growth, and no memory leak — a deliberate ceiling: anyone needing mo
 than one-step history must go to the logs. The uniform generic also keeps the CRD
 status shape regular across fields. The cost is a fixed amount of extra data on
 every field even when a consumer only wants the current value.
+
+### 2026-12 clarification: `prev*` is previous distinct value
+
+`prevValue` is not a record of the immediately preceding observation. It is the
+**previous distinct value**: the state/hash that the current `value` transitioned
+out of. Repeated observations of the same value refresh the current
+`queried`/`observed`/`src` fields but must not rotate `prevValue`.
+
+The timestamp window is interpreted by `step`:
+
+- `step: pre` — `value` owns the current window. `value` is valid from
+  `prevObserved` to `observed`; `prevValue` was valid until `prevQueried`.
+- `step: post` — the record closes the previous window while still exposing the
+  new current value. `prevValue` is valid from `prevObserved` until `queried`;
+  `value` is valid at `observed` and will get its own `step: pre` window on the
+  next same-value observation.
+
+On the first observation there is no known previous distinct value. In the CRD
+projection, `prevValue` is `unknown` and `step` is `pre`; `prevQueried`,
+`prevObserved`, and `prevSrc` anchor the first known sample. Once a previous
+value exists, `value` and `prevValue` should therefore represent different
+values. Keeping the current slot stable across no-change samples lets the value's
+time box grow instead of collapsing history to the last poll.
 
 ## Alternatives rejected
 
