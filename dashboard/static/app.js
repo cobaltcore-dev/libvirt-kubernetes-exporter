@@ -5,12 +5,17 @@
 (() => {
   'use strict';
 
-  const appVersion = 'consistent-uuid-column-style-2026-12-05';
+  const appVersion = 'legacy-heartbeat-slices-2026-12-09';
   const dashboardDebugEnabled = false;
   const debugVMUUID = '23ba86ea-60a6-488e-b993-547d62609b20';
   const monoFont = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
   const minViewDuration = 100;
   const maxViewDuration = 24 * 60 * 60 * 1000;
+  const novaCDCDelayAlpha = 0.88;
+  const novaCDCDelayDefaultMs = 1500;
+  const novaCDCDelayMaxMs = 60_000;
+  const novaCDCDelayVisibilityGraceMs = 5000;
+  let novaCDCDelayMeasurementPausedUntil = 0;
 
   const statusColors = new Map(Object.entries({
     nostate: '#667085',
@@ -28,16 +33,66 @@
     invalid: '#ff4d8d',
   }));
 
+  const novaVMStateColors = new Map(Object.entries({
+    active: '#35c878',
+    stopped: '#697386',
+    paused: '#f5b841',
+    suspended: '#b47cff',
+    resized: '#7c9cff',
+    rescued: '#7c9cff',
+    soft_deleted: '#4b5565',
+    deleted: '#2d3648',
+    error: '#f97066',
+    building: '#62b8ff',
+    shelved: '#8da1b5',
+    shelved_offloaded: '#667085',
+    unknown: '#9aa4b2',
+  }));
+
+  const novaPowerStateColors = new Map(Object.entries({
+    '0 nostate': '#667085',
+    '1 running': '#35c878',
+    '3 paused': '#f5b841',
+    '4 shutdown': '#697386',
+    '6 crashed': '#f97066',
+    '7 suspended': '#b47cff',
+    unknown: '#9aa4b2',
+  }));
+
+  const novaObservationFields = ['nova.vm_state', 'nova.task_state', 'nova.power_state', 'nova.host'];
+  const groupingModes = ['vm-host', 'host-vm'];
+  const detailObservationFields = ['status', 'xmlHash', 'nova.vm_state', 'nova.task_state', 'nova.power_state', 'nova.host'];
+  const detailPresetFields = {
+    minimal: ['status', 'nova.task_state', 'nova.host'],
+    migration: ['status', 'nova.vm_state', 'nova.task_state', 'nova.power_state', 'nova.host'],
+    all: detailObservationFields,
+  };
+  const observationLabels = new Map(Object.entries({
+    status: 'libvirt status',
+    xmlHash: 'libvirt xmlHash',
+    'nova.vm_state': 'Nova vm_state',
+    'nova.task_state': 'Nova task_state',
+    'nova.power_state': 'Nova power_state',
+    'nova.host': 'Nova host',
+  }));
+
   const els = {
     canvas: document.getElementById('timelineCanvas'),
     tooltip: document.getElementById('tooltip'),
     context: document.getElementById('contextInput'),
+    autoconnect: document.getElementById('autoconnectCheckbox'),
     connect: document.getElementById('connectButton'),
     fake: document.getElementById('fakeButton'),
     grouping: document.getElementById('groupingSelect'),
+    groupingCycle: document.getElementById('groupingCycleButton'),
+    hostBasis: document.getElementById('hostBasisSelect'),
     field: document.getElementById('fieldSelect'),
     filter: document.getElementById('filterInput'),
     follow: document.getElementById('followCheckbox'),
+    smoothNow: document.getElementById('smoothNowCheckbox'),
+    details: document.getElementById('detailsCheckbox'),
+    detailOptions: document.getElementById('detailOptionsButton'),
+    detailOptionsPopover: document.getElementById('detailOptionsPopover'),
     rawEvents: document.getElementById('rawEventsCheckbox'),
     fit: document.getElementById('fitButton'),
     reset: document.getElementById('resetButton'),
@@ -62,6 +117,11 @@
       this.markerMap = new Map();
       this.rawEvents = [];
       this.rawEventMap = new Map();
+      this.libvirtHostByVM = new Map();
+      this.novaOpenBoxes = new Map();
+      this.novaConnectionUp = false;
+      this.novaGapStart = NaN;
+      this.novaCDCDelayMs = NaN;
       this.eventCount = 0;
       this.minTime = Infinity;
       this.maxTime = -Infinity;
@@ -73,6 +133,11 @@
       this.markerMap.clear();
       this.rawEvents = [];
       this.rawEventMap.clear();
+      this.libvirtHostByVM.clear();
+      this.novaOpenBoxes.clear();
+      this.novaConnectionUp = false;
+      this.novaGapStart = NaN;
+      this.novaCDCDelayMs = NaN;
       this.eventCount = 0;
       this.minTime = Infinity;
       this.maxTime = -Infinity;
@@ -80,14 +145,197 @@
 
     ingest(event) {
       this.eventCount++;
+      if (event.vmUUID && event.host) this.libvirtHostByVM.set(event.vmUUID, event.host);
       this.ingestObservation('status', event, event.status);
       this.ingestObservation('xmlHash', event, event.xmlHash);
+    }
+
+    ingestNovaInstance(event) {
+      this.eventCount++;
+      this.observeNovaCDCDelay(event);
+      const vmUUID = event.vmUUID || event.uuid || 'unknown-vm';
+      if (novaEventRemoved(event)) {
+        this.closeNovaBoxesForVM(vmUUID, novaRemovalTime(event), 'nova-delete');
+        return;
+      }
+      const novaHost = event.hypervisor || event.host || event.node || 'nova-unknown-host';
+      const libvirtHost = this.libvirtHostByVM.get(vmUUID) || novaHost;
+      const base = {
+        context: event.context || '',
+        name: event.name || `nova-${vmUUID}`,
+        vmUUID,
+        vmName: event.vmName || event.displayName || '',
+        novaName: event.vmName || event.displayName || '',
+        host: novaHost,
+        novaHost,
+        libvirtHost,
+        ttl: '',
+      };
+      for (const field of novaObservationFields) {
+        const observation = novaObservationRecord(field, event);
+        if (observation) this.ingestNovaObservation(field, base, observation);
+      }
+    }
+
+    observeNovaCDCDelay(event) {
+      if (!event || event.snapshot) return;
+      const now = Date.now();
+      if (document.hidden || now < novaCDCDelayMeasurementPausedUntil) return;
+      const row = event.after || event.before || event;
+      const observed = parseTime(event.observed || formatNovaTime(row?.updatedAt || row?.updated_at || event.updatedAt));
+      if (!Number.isFinite(observed)) return;
+      const measured = clamp(now - observed, 0, novaCDCDelayMaxMs);
+      this.novaCDCDelayMs = Number.isFinite(this.novaCDCDelayMs)
+        ? novaCDCDelayAlpha * this.novaCDCDelayMs + (1 - novaCDCDelayAlpha) * measured
+        : measured;
+    }
+
+    novaApproxDelayMs() {
+      return Number.isFinite(this.novaCDCDelayMs) ? this.novaCDCDelayMs : novaCDCDelayDefaultMs;
+    }
+
+    ingestNovaObservation(field, event, observation) {
+      if (!observation) return;
+      const observed = parseTime(observation.observed || observation.queried);
+      if (!Number.isFinite(observed)) return;
+
+      const vmUUID = event.vmUUID || event.name || 'unknown-vm';
+      const host = event.novaHost || event.host || 'unknown-host';
+      const value = observation.value || 'unknown';
+      const pathKey = `${field}|${vmUUID}`;
+      const current = this.novaOpenBoxes.get(pathKey);
+      const sameHost = current && (current.novaHost || current.host) === host;
+      const sameValue = current && current.value === value;
+      const src = observation.src || 'nova-cdc';
+
+      if (current && (!sameHost || !sameValue)) {
+        this.closeNovaBox(current, observed, src);
+        this.novaOpenBoxes.delete(pathKey);
+      }
+
+      const open = this.novaOpenBoxes.get(pathKey);
+      if (open && sameHost && sameValue) {
+        this.extendNovaBox(open, observed, src);
+        return;
+      }
+
+      const prevObserved = parseTime(observation.prevObserved || observation.observed || observation.queried);
+      const useSnapshotHistory = observation.src === 'nova-snapshot' && !Number.isFinite(this.novaGapStart);
+      const start = useSnapshotHistory && Number.isFinite(prevObserved) ? Math.min(prevObserved, observed) : observed;
+      const startText = useSnapshotHistory
+        ? (observation.prevObserved || observation.observed || observation.queried)
+        : (observation.observed || observation.queried);
+      const box = this.createNovaBox(field, event, observation, {
+        value,
+        start,
+        startText,
+        observed,
+        src,
+      });
+      this.novaOpenBoxes.set(pathKey, box);
+    }
+
+    createNovaBox(field, event, observation, window) {
+      const vmUUID = event.vmUUID || event.name || 'unknown-vm';
+      const host = event.novaHost || event.host || 'unknown-host';
+      const key = `${field}|${vmUUID}|${host}|${window.startText || window.start}|${window.value}|nova-current`;
+      const box = {
+        key,
+        field,
+        vmUUID,
+        vmName: event.vmName || '',
+        novaName: event.novaName || '',
+        objectName: event.name || '',
+        host,
+        novaHost: event.novaHost || host,
+        libvirtHost: event.libvirtHost || host,
+        value: window.value,
+        prevValue: observation.prevValue || 'unknown',
+        src: window.src,
+        prevSrc: observation.prevSrc || '',
+        step: observation.step || 'pre',
+        transitionValue: window.value,
+        ttlMs: NaN,
+        start: window.start,
+        startText: window.startText,
+        latestQueried: window.observed,
+        latestSrc: window.src,
+        latestObserved: window.observed,
+        firstObserved: window.observed,
+        openEnded: true,
+        openUntil: NaN,
+        sourceKind: 'nova-cdc',
+        samples: [],
+        sampleMap: new Map(),
+        observed: [],
+      };
+      this.boxes.set(key, box);
+      this.extendNovaBox(box, window.observed, window.src);
+      return box;
+    }
+
+    extendNovaBox(box, observed, src) {
+      if (!Number.isFinite(observed)) return;
+      box.openEnded = true;
+      box.openUntil = NaN;
+      box.latestQueried = Math.max(box.latestQueried, observed);
+      box.latestObserved = Math.max(box.latestObserved, observed);
+      box.firstObserved = Math.min(box.firstObserved, observed);
+      box.latestSrc = src || box.latestSrc;
+      addSample(box, observed, src || 'nova-cdc');
+      box.observed.push(observed);
+      box.samples.sort((a, b) => a.queried - b.queried);
+      this.minTime = Math.min(this.minTime, box.start, observed);
+      this.maxTime = Math.max(this.maxTime, observed);
+    }
+
+    closeNovaBox(box, at, src) {
+      if (!box || !Number.isFinite(at)) return;
+      box.openEnded = false;
+      box.openUntil = at;
+      box.latestQueried = Math.max(box.latestQueried, at);
+      box.latestObserved = Math.max(box.latestObserved, at);
+      box.latestSrc = src || box.latestSrc;
+      addSample(box, at, src || 'nova-cdc');
+      box.samples.sort((a, b) => a.queried - b.queried);
+      this.maxTime = Math.max(this.maxTime, at);
+    }
+
+    closeNovaBoxesForVM(vmUUID, at, src) {
+      if (!Number.isFinite(at)) at = Date.now();
+      for (const [pathKey, box] of this.novaOpenBoxes.entries()) {
+        if (box.vmUUID !== vmUUID) continue;
+        this.closeNovaBox(box, at, src || 'nova-cdc');
+        this.novaOpenBoxes.delete(pathKey);
+      }
+    }
+
+    noteNovaConnection(connected) {
+      this.novaConnectionUp = connected;
+      if (connected) return false;
+      const now = Date.now();
+      let changed = false;
+      for (const box of this.novaOpenBoxes.values()) {
+        this.closeNovaBox(box, now, 'nova-disconnect');
+        changed = true;
+      }
+      this.novaOpenBoxes.clear();
+      this.novaGapStart = now;
+      return changed;
+    }
+
+    finishNovaReconnectSnapshot() {
+      this.novaGapStart = NaN;
     }
 
     ingestObservation(field, event, observation) {
       if (!observation) return;
 
-      const step = (observation.step || 'pre').toLowerCase();
+      const step = (observation.step || '').toLowerCase();
+      if (!step) {
+        this.ingestLegacyObservation(field, event, observation);
+        return;
+      }
       const missedEvent = isMissedLibvirtEvent(field, observation, step);
       debugObservation(field, event, observation, step, missedEvent);
       if (step === 'post') {
@@ -143,6 +391,35 @@
         end: parseTime(observation.observed || observation.queried),
         queried: parseTime(observation.queried || observation.observed),
         observed: parseTime(observation.observed || observation.queried),
+        transitionValue: observation.value || 'unknown',
+        ttlMs: parseDuration(event.ttl),
+        missedEvent: false,
+        missedEventTime: NaN,
+      });
+    }
+
+    // NOTE: this should be removed once the operator patch is rolled out to prod
+    ingestLegacyObservation(field, event, observation) {
+      // Older LibvirtDomainHeartbeat CRDs did not expose the step semantics, and
+      // some versions rewrote prevObserved on each poll. Do not use those fields
+      // to re-anchor an existing value window: render each received poll as an
+      // immutable query slice instead.
+      const startText = observation.prevQueried || observation.queried || observation.observed;
+      const endText = observation.queried || observation.observed || observation.prevQueried;
+      const start = parseTime(startText);
+      const end = parseTime(endText);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) return;
+      this.ingestBox(field, event, {
+        value: observation.value || 'unknown',
+        prevValue: observation.prevValue || 'unknown',
+        src: observation.src || '',
+        prevSrc: observation.prevSrc || '',
+        step: 'legacy',
+        start: Math.min(start, end),
+        startText: startText || endText,
+        end: Math.max(start, end),
+        queried: parseTime(observation.queried || endText),
+        observed: parseTime(observation.observed || observation.queried || endText),
         transitionValue: observation.value || 'unknown',
         ttlMs: parseDuration(event.ttl),
         missedEvent: false,
@@ -290,7 +567,7 @@
       return true;
     }
 
-    rows(grouping, field, filterText) {
+    rows(grouping, field, filterText, selection = null) {
       const filter = filterText.trim().toLowerCase();
       const groups = new Map();
       for (const box of this.boxes.values()) {
@@ -298,11 +575,12 @@
         if (filter && !vmSearchText(box).includes(filter)) continue;
 
         const vmLabel = bestVMLabel(box);
-        const groupKey = grouping === 'host-vm' ? box.host : box.vmUUID;
-        const groupLabel = grouping === 'host-vm' ? box.host : vmLabel;
+        const displayHost = this.displayHostForBox(box);
+        const groupKey = grouping === 'host-vm' ? displayHost : box.vmUUID;
+        const groupLabel = grouping === 'host-vm' ? displayHost : vmLabel;
         const groupSubLabel = grouping === 'host-vm' ? '' : box.vmUUID;
-        const laneKey = grouping === 'host-vm' ? box.vmUUID : box.host;
-        const laneLabel = grouping === 'host-vm' ? vmLabel : box.host;
+        const laneKey = grouping === 'host-vm' ? box.vmUUID : displayHost;
+        const laneLabel = grouping === 'host-vm' ? vmLabel : displayHost;
 
         let group = groups.get(groupKey);
         if (!group) {
@@ -357,6 +635,7 @@
       const rows = Array.from(groups.values()).sort((a, b) => compareGroups(a, b, grouping));
       for (const group of rows) {
         group.lanes = Array.from(group.lanes.values()).sort((a, b) => compareLanes(a, b, grouping));
+        this.injectDetailLanes(grouping, field, group, selection, filter);
         for (const lane of group.lanes) {
           lane.boxes.sort((a, b) => a.start - b.start || a.latestQueried - b.latestQueried);
           lane.markers.sort((a, b) => a.time - b.time);
@@ -364,6 +643,103 @@
         }
       }
       return rows;
+    }
+
+    injectDetailLanes(grouping, field, group, selection, filter) {
+      if (!selection?.vmUUID) return;
+      if (filter && !String(selection.searchText || selection.vmUUID).toLowerCase().includes(filter)) return;
+      if (grouping === 'vm-host') {
+        if (group.key !== selection.vmUUID) return;
+        const expanded = [];
+        for (const lane of group.lanes) {
+          expanded.push(lane);
+          expanded.push(...this.libvirtDetailLanesForHost(field, selection, lane.key));
+        }
+        expanded.push(...this.novaDetailLanesForSelection(field, selection));
+        group.lanes = expanded;
+        return;
+      }
+
+      let insertAt = -1;
+      for (let i = 0; i < group.lanes.length; i++) {
+        const lane = group.lanes[i];
+        if (lane.key !== selection.vmUUID) continue;
+        if (selection.host && group.key !== selection.host) continue;
+        insertAt = i;
+        break;
+      }
+      if (insertAt < 0) return;
+      const detailLanes = [
+        ...this.libvirtDetailLanesForHost(field, selection, group.key),
+        ...this.novaDetailLanesForSelection(field, selection),
+      ];
+      if (detailLanes.length > 0) group.lanes.splice(insertAt + 1, 0, ...detailLanes);
+    }
+
+    libvirtDetailLanesForHost(currentField, selection, host) {
+      const lanes = [];
+      for (const detailField of enabledDetailFields().filter(isLibvirtField)) {
+        if (detailField === currentField) continue;
+        const boxes = [];
+        const markers = [];
+        for (const box of this.boxes.values()) {
+          if (box.vmUUID === selection.vmUUID && box.field === detailField && box.host === host) boxes.push(box);
+        }
+        for (const marker of this.markers) {
+          if (marker.vmUUID === selection.vmUUID && marker.field === detailField && marker.host === host) markers.push(marker);
+        }
+        if (boxes.length === 0 && markers.length === 0) continue;
+        lanes.push({
+          key: `__detail__:${host}:${detailField}`,
+          label: observationLabel(detailField),
+          boxes,
+          markers,
+          rawEvents: [],
+          detail: true,
+          detailField,
+          vmUUID: selection.vmUUID,
+          host,
+        });
+      }
+      return lanes;
+    }
+
+    novaDetailLanesForSelection(currentField, selection) {
+      const lanes = [];
+      for (const detailField of enabledDetailFields().filter(isCDCField)) {
+        if (detailField === currentField) continue;
+        const boxes = [];
+        const markers = [];
+        for (const box of this.boxes.values()) {
+          if (box.vmUUID === selection.vmUUID && box.field === detailField) boxes.push(box);
+        }
+        for (const marker of this.markers) {
+          if (marker.vmUUID === selection.vmUUID && marker.field === detailField) markers.push(marker);
+        }
+        if (boxes.length === 0 && markers.length === 0) continue;
+        lanes.push({
+          key: `__detail__:nova:${detailField}`,
+          label: observationLabel(detailField),
+          boxes,
+          markers,
+          rawEvents: [],
+          detail: true,
+          detailField,
+          vmUUID: selection.vmUUID,
+        });
+      }
+      return lanes;
+    }
+
+    displayHostForBox(box) {
+      if (box?.sourceKind !== 'nova-cdc') return box.host || 'unknown-host';
+      if (novaHostBasis() === 'libvirt') {
+        if (box.openEnded && this.libvirtHostByVM.has(box.vmUUID)) {
+          return this.libvirtHostByVM.get(box.vmUUID);
+        }
+        return box.libvirtHost || box.novaHost || box.host || 'unknown-host';
+      }
+      return box.novaHost || box.host || 'unknown-host';
     }
   }
 
@@ -398,14 +774,19 @@
       this.dragMoved = false;
       this.hits = [];
       this.visibleLaneCount = 0;
-      this.followFrameMs = 16;
-      this.lastFollowRender = 0;
       this.lastLabelHTML = '';
       this.lastDebugDrawSignature = '';
       this.currentLayout = null;
       this.hoveredLaneId = '';
       this.hoveredGroupId = '';
+      this.selectedVMUUID = '';
+      this.selectedHost = '';
+      this.selectedSearchText = '';
+      this.hoveredNowLine = false;
       this.hoverLockedUntilMouseMove = null;
+      this.suppressCanvasClick = false;
+      this.suppressCanvasDblClick = false;
+      this.suppressCanvasDblClickTimer = 0;
       this.focusedRawEvent = null;
       this.focusAnimationFrame = 0;
       this.focusedLane = null;
@@ -432,16 +813,46 @@
           return;
         }
         event.preventDefault();
+        const deltaX = wheelDeltaToPixels(event.deltaX, event.deltaMode);
+        const deltaY = wheelDeltaToPixels(event.deltaY, event.deltaMode);
+        if (!event.ctrlKey && Math.abs(deltaX) > Math.abs(deltaY)) {
+          this.setFollow(false);
+          this.viewEnd += deltaX / this.pixelsPerMs();
+          this.invalidate();
+          return;
+        }
         const ratio = clamp((x - this.labelWidth) / this.plotWidth(), 0, 1);
         const cursorTime = this.viewStart() + ratio * this.duration;
-        const factor = Math.exp(event.deltaY * 0.0015);
+        const factor = Math.exp(deltaY * 0.0015);
         this.duration = clamp(this.duration * factor, minViewDuration, maxViewDuration);
+        if (this.follow && this.isNowLineHitX(x)) {
+          this.viewEnd = this.followEnd();
+          this.invalidate();
+          return;
+        }
         this.setFollow(false);
         this.viewEnd = cursorTime + (1 - ratio) * this.duration;
         this.invalidate();
       }, { passive: false });
 
       this.canvas.addEventListener('mousedown', (event) => {
+        const rect = this.canvas.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        if (this.isNowLineHitX(x) && y >= this.topPad) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.suppressCanvasClick = true;
+          this.suppressCanvasDblClick = true;
+          if (this.suppressCanvasDblClickTimer) window.clearTimeout(this.suppressCanvasDblClickTimer);
+          this.suppressCanvasDblClickTimer = window.setTimeout(() => {
+            this.suppressCanvasDblClick = false;
+            this.suppressCanvasDblClickTimer = 0;
+          }, 450);
+          this.setFollow(true);
+          this.setNowLineHovered(true);
+          return;
+        }
         this.dragging = true;
         this.dragLastX = event.clientX;
         this.dragLastY = event.clientY;
@@ -503,8 +914,21 @@
       this.canvas.addEventListener('mouseleave', () => {
         if (this.hoverLockedUntilMouseMove) return;
         this.hoverLockedUntilMouseMove = null;
+        this.setNowLineHovered(false);
         this.setHoveredLane('');
         if (!this.dragging) this.hideTooltip();
+      });
+
+      this.canvas.addEventListener('click', (event) => {
+        if (this.suppressCanvasClick || this.isNowLineHitEvent(event)) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.suppressCanvasClick = false;
+          return;
+        }
+        if (this.dragMoved) return;
+        const laneLayout = this.laneLayoutAtEvent(event);
+        if (laneLayout) this.selectLane(laneLayout);
       });
 
       this.shell.addEventListener('scroll', () => {
@@ -583,6 +1007,16 @@
       });
 
       this.canvas.addEventListener('dblclick', (event) => {
+        if (this.suppressCanvasDblClick || this.isNowLineHitEvent(event)) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.suppressCanvasDblClick = false;
+          if (this.suppressCanvasDblClickTimer) {
+            window.clearTimeout(this.suppressCanvasDblClickTimer);
+            this.suppressCanvasDblClickTimer = 0;
+          }
+          return;
+        }
         if (this.dragMoved) return;
         const laneLayout = this.laneLayoutAtEvent(event);
         if (laneLayout && this.switchGroupingKeepingLane(laneLayout, event)) return;
@@ -600,11 +1034,82 @@
       this.invalidate();
     }
 
+    selectLane(laneLayout) {
+      if (!laneLayout) return;
+      if (!detailsEnabled()) return;
+      if (laneLayout.lane?.detail) {
+        this.switchToDetailObservation(laneLayout.lane.detailField);
+        return;
+      }
+      const grouping = els.grouping.value;
+      const vmUUID = grouping === 'host-vm' ? laneLayout.lane.key : laneLayout.group.key;
+      const host = grouping === 'host-vm' ? laneLayout.group.key : laneLayout.lane.key;
+      const same = this.selectedVMUUID === vmUUID && this.selectedHost === host;
+      this.selectedVMUUID = same ? '' : vmUUID;
+      this.selectedHost = same ? '' : host;
+      this.selectedSearchText = same ? '' : [vmUUID, host, laneLayout.group.label, laneLayout.group.subLabel, laneLayout.lane.label].join(' ');
+      this.lastLabelHTML = '';
+      this.invalidate();
+      renderRawEventLog();
+    }
+
+    clearSelection() {
+      if (!this.selectedVMUUID && !this.selectedHost) return;
+      this.selectedVMUUID = '';
+      this.selectedHost = '';
+      this.selectedSearchText = '';
+      this.lastLabelHTML = '';
+      this.invalidate();
+      renderRawEventLog();
+    }
+
+    switchToDetailObservation(field) {
+      if (!field || els.field.value === field) return;
+      els.field.value = field;
+      syncHostBasisControl();
+      this.lastLabelHTML = '';
+      this.invalidate();
+      renderRawEventLog();
+    }
+
+    detailSelection() {
+      if (!detailsEnabled()) return null;
+      if (!this.selectedVMUUID) return null;
+      return {
+        vmUUID: this.selectedVMUUID,
+        host: this.selectedHost,
+        searchText: this.selectedSearchText || this.selectedVMUUID,
+      };
+    }
+
+    setNowLineHovered(hovered) {
+      if (this.hoveredNowLine === hovered) return;
+      this.hoveredNowLine = hovered;
+      if (!this.dragging) this.canvas.style.cursor = hovered ? 'pointer' : 'crosshair';
+      this.invalidate();
+    }
+
     updateCanvasLaneHover(event) {
       if (this.shouldKeepHoverLock(event)) return;
       this.hoverLockedUntilMouseMove = null;
+      const rect = this.canvas.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      this.setNowLineHovered(y >= this.topPad && this.isNowLineHitX(x));
       const laneLayout = this.laneLayoutAtEvent(event);
       this.setHoveredLane(laneLayout?.id || '');
+    }
+
+    isNowLineHitX(x) {
+      const nowX = this.timeToX(Date.now());
+      return Number.isFinite(nowX) && Math.abs(x - nowX) <= 12;
+    }
+
+    isNowLineHitEvent(event) {
+      const rect = this.canvas.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      return y >= this.topPad && this.isNowLineHitX(x);
     }
 
     shouldKeepHoverLock(event) {
@@ -630,7 +1135,7 @@
 
       els.grouping.value = nextGrouping;
       this.remapColumnWidthsForGrouping(nextGrouping);
-      const rows = this.model.rows(nextGrouping, els.field.value, els.filter.value);
+      const rows = this.model.rows(nextGrouping, els.field.value, els.filter.value, this.detailSelection());
       const layout = this.computeLayout(rows);
       this.currentLayout = layout;
       const targetLane = layout.lanes.find((candidate) => candidate.id === targetLaneId);
@@ -651,6 +1156,18 @@
       this.invalidate();
       renderRawEventLog();
       return true;
+    }
+
+    switchGroupingKeepingSelection() {
+      if (!detailsEnabled() || !this.selectedVMUUID || !this.selectedHost) return false;
+      if (this.dirty || !this.currentLayout) this.render();
+      const grouping = els.grouping.value;
+      const selectedLaneId = grouping === 'host-vm'
+        ? `${this.selectedHost}${this.selectedVMUUID}`
+        : `${this.selectedVMUUID}${this.selectedHost}`;
+      const laneLayout = this.currentLayout?.lanes.find((candidate) => candidate.id === selectedLaneId && !candidate.lane?.detail);
+      if (!laneLayout) return false;
+      return this.switchGroupingKeepingLane(laneLayout, null);
     }
 
     flashLane(laneId) {
@@ -718,7 +1235,7 @@
 
     focusRawLibvirtEvent(event) {
       const grouping = els.grouping.value;
-      const rows = this.model.rows(grouping, els.field.value, els.filter.value);
+      const rows = this.model.rows(grouping, els.field.value, els.filter.value, this.detailSelection());
       const laneId = rawEventVisibleLaneID(event, rows, grouping);
       if (!laneId) return false;
       if (this.dirty || !this.currentLayout) this.render();
@@ -873,7 +1390,7 @@
 
     autoFitColumn(column) {
       const grouping = els.grouping.value;
-      const rows = this.model.rows(grouping, els.field.value, els.filter.value);
+      const rows = this.model.rows(grouping, els.field.value, els.filter.value, this.detailSelection());
       const ctx = this.ctx;
       if (column === 'name') {
         let width = 80;
@@ -910,7 +1427,6 @@
       els.follow.checked = enabled;
       if (enabled) {
         this.viewEnd = this.followEnd();
-        this.lastFollowRender = 0;
       }
       this.invalidate();
     }
@@ -932,7 +1448,7 @@
     }
 
     visibleDataTimeRange() {
-      const rows = this.model.rows(els.grouping.value, els.field.value, els.filter.value);
+      const rows = this.model.rows(els.grouping.value, els.field.value, els.filter.value, this.detailSelection());
       let min = Infinity;
       let max = -Infinity;
       const include = (value) => {
@@ -944,7 +1460,7 @@
         for (const lane of group.lanes) {
           for (const box of lane.boxes || []) {
             include(box.start);
-            include(box.latestQueried);
+            include(boxRenderEnd(box));
             include(box.latestObserved);
           }
           for (const marker of lane.markers || []) {
@@ -957,8 +1473,7 @@
 
     followEnd() {
       const current = Date.now();
-      const anchor = Math.max(current, Number.isFinite(this.model.maxTime) ? this.model.maxTime : current);
-      return anchor + this.duration * 0.05;
+      return current + this.duration * 0.05;
     }
 
     viewStart() {
@@ -985,11 +1500,12 @@
       this.dirty = true;
     }
 
-    frame(timestamp) {
-      if (this.follow && timestamp - this.lastFollowRender >= this.followFrameMs) {
+    frame() {
+      if (this.follow) {
         this.viewEnd = this.followEnd();
         this.dirty = true;
-        this.lastFollowRender = timestamp;
+      } else if (els.smoothNow?.checked) {
+        this.dirty = true;
       }
       if (this.dirty) this.render();
       requestAnimationFrame((nextTimestamp) => this.frame(nextTimestamp));
@@ -997,7 +1513,7 @@
 
     render() {
       this.dirty = false;
-      const rows = this.model.rows(els.grouping.value, els.field.value, els.filter.value);
+      const rows = this.model.rows(els.grouping.value, els.field.value, els.filter.value, this.detailSelection());
       const layout = this.computeLayout(rows);
       this.currentLayout = layout;
       this.visibleLaneCount = layout.lanes.length;
@@ -1020,6 +1536,7 @@
       ctx.rect(0, this.topPad, this.canvas.clientWidth, Math.max(0, this.canvas.clientHeight - this.topPad));
       ctx.clip();
       this.drawRows(ctx, layout, scrollTop);
+      this.drawSelectionRanges(ctx, layout, scrollTop);
       ctx.restore();
       this.drawNowLine(ctx);
       this.updateStats(rows);
@@ -1041,6 +1558,42 @@
         y += this.groupGap;
       }
       return { groups, lanes, height: Math.max(560, y + 20) };
+    }
+
+    isSelectedLaneLayout(laneLayout) {
+      if (!this.selectedVMUUID || !laneLayout || laneLayout.lane?.detail) return false;
+      const grouping = els.grouping.value;
+      if (grouping === 'vm-host') return laneLayout.group.key === this.selectedVMUUID;
+      return laneLayout.group.key === this.selectedHost && laneLayout.lane.key === this.selectedVMUUID;
+    }
+
+    isSelectionDetailLane(laneLayout) {
+      if (!this.selectedVMUUID || !laneLayout?.lane?.detail) return false;
+      const grouping = els.grouping.value;
+      if (grouping === 'vm-host') return laneLayout.group.key === this.selectedVMUUID;
+      return laneLayout.group.key === this.selectedHost && laneLayout.lane.vmUUID === this.selectedVMUUID;
+    }
+
+    selectionRanges(layout) {
+      const ranges = [];
+      let current = null;
+      for (const laneLayout of layout.lanes) {
+        const selected = this.isSelectedLaneLayout(laneLayout) || this.isSelectionDetailLane(laneLayout);
+        if (!selected) {
+          if (current) {
+            ranges.push(current);
+            current = null;
+          }
+          continue;
+        }
+        if (!current) {
+          current = { y1: laneLayout.y, y2: laneLayout.y + laneLayout.height };
+        } else {
+          current.y2 = laneLayout.y + laneLayout.height;
+        }
+      }
+      if (current) ranges.push(current);
+      return ranges;
     }
 
     resizeCanvas(cssHeight) {
@@ -1079,18 +1632,25 @@
 
       const rowsHTML = rows.map(({ id, groupId, group, lane, displayY, showGroupLabel }) => {
         const groupTitle = group.subLabel ? `${group.label} ${group.subLabel}` : group.label;
-        const nameHTML = showGroupLabel ? `<span class="label-name">${escapeHTML(group.label)}</span>` : '';
-        const uuidHTML = grouping === 'host-vm'
+        const nameHTML = lane.detail ? '' : (showGroupLabel ? `<span class="label-name">${escapeHTML(group.label)}</span>` : '');
+        const uuidHTML = lane.detail
+          ? `<span class="label-uuid">detail</span>`
+          : (grouping === 'host-vm'
           ? `<span class="label-uuid">${escapeHTML(lane.label)}</span>`
-          : (showGroupLabel && group.subLabel ? `<span class="label-uuid">${escapeHTML(group.subLabel)}</span>` : '');
-        const laneHTML = grouping === 'host-vm'
+          : (showGroupLabel && group.subLabel ? `<span class="label-uuid">${escapeHTML(group.subLabel)}</span>` : ''));
+        const laneHTML = lane.detail
+          ? `↳ ${escapeHTML(lane.label)}`
+          : (grouping === 'host-vm'
           ? `<span class="label-uuid">${escapeHTML(lane.key)}</span>`
-          : escapeHTML(lane.label);
+          : escapeHTML(lane.label));
         const title = grouping === 'host-vm' ? `${groupTitle} / ${lane.label} / ${lane.key}` : `${groupTitle} / ${lane.label}`;
         const classes = ['label-row'];
+        if (lane.detail) classes.push('detail-row');
         if (showGroupLabel) classes.push('group-start');
         if (groupId === this.hoveredGroupId) classes.push('group-hovered');
         if (id === this.hoveredLaneId) classes.push('hovered');
+        if (this.isSelectedLaneLayout({ id, groupId, group, lane })) classes.push('selected');
+        if (this.isSelectionDetailLane({ id, groupId, group, lane })) classes.push('selection-detail');
         return `<div class="${classes.join(' ')}" data-lane-id="${escapeHTML(id)}" style="top:${Math.round(displayY)}px;height:${this.laneHeight}px" title="${escapeHTML(title)}">` +
           `<span class="label-vm-name">${nameHTML}</span>` +
           `<span class="label-vm-uuid">${uuidHTML}</span>` +
@@ -1169,6 +1729,10 @@
           ctx.fillStyle = 'rgb(98 184 255 / 5%)';
           ctx.fillRect(0, displayY, this.canvas.clientWidth, this.laneHeight);
         }
+        if (this.isSelectedLaneLayout(laneLayout) || this.isSelectionDetailLane(laneLayout)) {
+          ctx.fillStyle = lane.detail ? 'rgb(98 184 255 / 9%)' : 'rgb(98 184 255 / 7%)';
+          ctx.fillRect(0, displayY, this.canvas.clientWidth, this.laneHeight);
+        }
         if (id === this.hoveredLaneId) {
           ctx.fillStyle = 'rgb(98 184 255 / 10%)';
           ctx.fillRect(0, displayY, this.canvas.clientWidth, this.laneHeight);
@@ -1189,6 +1753,32 @@
         this.drawLaneBoxes(ctx, lane, displayY, mid);
         this.drawLaneRawLibvirtEvents(ctx, lane, displayY);
         this.drawLaneMarkers(ctx, lane, mid);
+      }
+    }
+
+    drawSelectionRanges(ctx, layout, scrollTop) {
+      const visibleBottom = this.canvas.clientHeight;
+      for (const range of this.selectionRanges(layout)) {
+        const y1 = range.y1 - scrollTop;
+        const y2 = range.y2 - scrollTop;
+        if (y2 < this.topPad || y1 > visibleBottom) continue;
+        const top = Math.max(this.topPad, y1);
+        const bottom = Math.min(visibleBottom, y2);
+        if (bottom <= top) continue;
+        ctx.save();
+        ctx.fillStyle = 'rgb(98 184 255 / 4%)';
+        ctx.fillRect(0, top, this.canvas.clientWidth, bottom - top);
+        ctx.strokeStyle = 'rgb(98 184 255 / 75%)';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(Math.round(this.labelWidth) + .5, Math.round(top) + .5, Math.max(0, this.canvas.clientWidth - this.labelWidth - 1), Math.max(0, bottom - top - 1));
+        ctx.strokeStyle = 'rgb(255 255 255 / 32%)';
+        ctx.beginPath();
+        ctx.moveTo(0, Math.round(top) + .5);
+        ctx.lineTo(this.canvas.clientWidth, Math.round(top) + .5);
+        ctx.moveTo(0, Math.round(bottom) + .5);
+        ctx.lineTo(this.canvas.clientWidth, Math.round(bottom) + .5);
+        ctx.stroke();
+        ctx.restore();
       }
     }
 
@@ -1295,9 +1885,11 @@
 
     debugBoxDrawPlan(box, displayY, viewStart, viewEnd) {
       const displayStart = boxDisplayStart(box);
+      const displayEnd = boxRenderEnd(box);
+      const solidEnd = boxSolidEnd(box, this.model.novaApproxDelayMs());
       const x1 = this.timeToX(displayStart);
-      const x2 = this.timeToX(box.latestQueried);
-      const visibleBox = !(box.latestQueried < viewStart || displayStart > viewEnd);
+      const x2 = this.timeToX(displayEnd);
+      const visibleBox = !(displayEnd < viewStart || displayStart > viewEnd);
       const clippedX1 = clamp(x1, this.labelWidth, this.canvas.clientWidth);
       let clippedX2 = clamp(x2, this.labelWidth, this.canvas.clientWidth);
       if (clippedX2 <= clippedX1 && x1 >= this.labelWidth && x1 <= this.canvas.clientWidth) {
@@ -1314,6 +1906,10 @@
         start: formatDebugTime(box.start),
         displayStart: formatDebugTime(displayStart),
         latestQueried: formatDebugTime(box.latestQueried),
+        displayEnd: formatDebugTime(displayEnd),
+        solidEnd: formatDebugTime(solidEnd),
+        openEnded: Boolean(box.openEnded),
+        cdcDelayMs: Math.round(this.model.novaApproxDelayMs()),
         latestObserved: formatDebugTime(box.latestObserved),
         visibleBox,
         x1: Math.round(x1 * 10) / 10,
@@ -1339,13 +1935,16 @@
       const latestLaneQueried = lane.boxes.reduce((latest, box) => Math.max(latest, box.latestQueried), -Infinity);
       for (const box of lane.boxes) {
         const displayStart = boxDisplayStart(box);
+        const displayEnd = boxRenderEnd(box);
+        const solidEnd = boxSolidEnd(box, this.model.novaApproxDelayMs());
         const ttlEnd = box.latestQueried + (Number.isFinite(box.ttlMs) ? box.ttlMs : 0);
-        if (Math.max(box.latestQueried, ttlEnd) < startView || displayStart > endView) {
+        if (Math.max(displayEnd, ttlEnd) < startView || displayStart > endView) {
           continue;
         }
 
         const x1 = this.timeToX(displayStart);
-        const x2 = this.timeToX(box.latestQueried);
+        const x2 = this.timeToX(displayEnd);
+        const solidX = this.timeToX(solidEnd);
         let clippedX1 = clamp(x1, this.labelWidth, this.canvas.clientWidth);
         let clippedX2 = clamp(x2, this.labelWidth, this.canvas.clientWidth);
         const color = colorFor(box.field, box.value);
@@ -1361,19 +1960,46 @@
         if (clippedX2 > clippedX1) {
           ctx.save();
           ctx.globalAlpha = boxOpacity(box);
-          ctx.fillStyle = color;
           roundRect(ctx, clippedX1, y, clippedX2 - clippedX1, this.boxHeight, 4);
-          ctx.fill();
+          ctx.clip();
+          const clippedSolidX = clamp(solidX, clippedX1, clippedX2);
+          const solidW = clippedSolidX - clippedX1;
+          if (solidW > 0) {
+            ctx.fillStyle = color;
+            ctx.fillRect(clippedX1, y, solidW, this.boxHeight);
+          }
+          if (clippedX2 > clippedSolidX) {
+            const gradient = ctx.createLinearGradient(clippedSolidX, 0, clippedX2, 0);
+            gradient.addColorStop(0, withAlpha(color, 0.78));
+            gradient.addColorStop(1, withAlpha(color, 0.12));
+            ctx.fillStyle = gradient;
+            ctx.fillRect(clippedSolidX, y, clippedX2 - clippedSolidX, this.boxHeight);
+          }
+          if (box.openEnded && box.sourceKind === 'nova-cdc' && solidX > clippedX1 && solidX < clippedX2) {
+            ctx.strokeStyle = 'rgb(255 255 255 / 32%)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(Math.round(solidX) + .5, y + 2);
+            ctx.lineTo(Math.round(solidX) + .5, y + this.boxHeight - 2);
+            ctx.stroke();
+          }
           ctx.restore();
+
+          ctx.save();
+          roundRect(ctx, clippedX1, y, clippedX2 - clippedX1, this.boxHeight, 4);
           ctx.strokeStyle = '#0a1018';
           ctx.lineWidth = 1;
           ctx.stroke();
+          ctx.restore();
 
           this.drawQueriedTicks(ctx, box, y, pxPerMs, displayStart);
           if (box.prevSrc === 'event' && x1 >= this.labelWidth && x1 <= this.canvas.clientWidth) {
             drawEventDot(ctx, x1, mid);
           }
-          if (box.latestSrc === 'event' && x2 >= this.labelWidth && x2 <= this.canvas.clientWidth) {
+          const latestEventX = this.timeToX(box.latestQueried);
+          if (box.latestSrc === 'event' && latestEventX >= this.labelWidth && latestEventX <= this.canvas.clientWidth) {
+            drawEventDot(ctx, latestEventX, mid);
+          } else if (!box.openEnded && box.latestSrc === 'event' && x2 >= this.labelWidth && x2 <= this.canvas.clientWidth) {
             drawEventDot(ctx, x2, mid);
           }
           if (clippedX2 - clippedX1 > 42) {
@@ -1384,7 +2010,7 @@
           }
           this.hits.push({ x1: clippedX1, x2: clippedX2, y1: y, y2: y + this.boxHeight, box });
         }
-        if (box.step !== 'post' && box.latestQueried === latestLaneQueried) {
+        if (!box.openEnded && box.step !== 'post' && box.step !== 'legacy' && box.latestQueried === latestLaneQueried) {
           this.drawTTLExpectationGradient(ctx, box, y);
         }
       }
@@ -1428,7 +2054,7 @@
       ctx.strokeStyle = 'rgb(255 255 255 / 58%)';
       ctx.lineWidth = 1;
       for (const sample of box.samples) {
-        if (sample.queried >= latest) continue;
+        if (!box.openEnded && sample.queried >= latest) continue;
         if (sample.queried <= displayStart) continue;
         const x = this.timeToX(sample.queried);
         if (x < this.labelWidth || x > this.canvas.clientWidth) continue;
@@ -1447,15 +2073,29 @@
       const x = this.timeToX(now);
       if (x < this.labelWidth || x > this.canvas.clientWidth) return;
       ctx.save();
+      if (this.hoveredNowLine) {
+        ctx.strokeStyle = 'rgb(98 184 255 / 22%)';
+        ctx.lineWidth = 11;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(x) + .5, 0);
+        ctx.lineTo(Math.round(x) + .5, this.canvas.clientHeight);
+        ctx.stroke();
+        ctx.strokeStyle = 'rgb(255 255 255 / 42%)';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(x) + .5, 0);
+        ctx.lineTo(Math.round(x) + .5, this.canvas.clientHeight);
+        ctx.stroke();
+      }
       ctx.strokeStyle = '#62b8ff';
-      ctx.lineWidth = 2;
+      ctx.lineWidth = this.hoveredNowLine ? 3 : 2;
       ctx.beginPath();
       ctx.moveTo(Math.round(x) + .5, 0);
       ctx.lineTo(Math.round(x) + .5, this.canvas.clientHeight);
       ctx.stroke();
       ctx.fillStyle = '#62b8ff';
       ctx.font = `600 11px ${monoFont}`;
-      ctx.fillText('now', x + 5, this.topPad + 5);
+      ctx.fillText(this.hoveredNowLine ? 'now · click to follow · wheel to zoom' : 'now', x + 5, this.topPad + 5);
       ctx.restore();
     }
 
@@ -1478,14 +2118,20 @@
       }
       const box = hit.box;
       const displayStart = boxDisplayStart(box);
+      const cdcDelayText = box.openEnded && box.sourceKind === 'nova-cdc'
+        ? `<span class="muted">CDC delay estimate: ~${escapeHTML(formatShortDuration(this.model.novaApproxDelayMs()))}; solid to now-delay, faded to now</span><br>`
+        : '';
       this.tooltip.hidden = false;
       this.tooltip.style.left = `${Math.min(window.innerWidth - 420, event.clientX + 14)}px`;
       this.tooltip.style.top = `${event.clientY + 14}px`;
       this.tooltip.innerHTML = `
         <strong>${escapeHTML(box.value)}</strong> <span class="muted">${escapeHTML(box.field)}</span><br>
         VM: ${escapeHTML(bestVMLabel(box))}<br>
-        Host: ${escapeHTML(box.host)}<br>
-        Current box: ${escapeHTML(formatDateTime(displayStart))} → ${escapeHTML(formatDateTime(box.latestQueried))}<br>
+        Host: ${escapeHTML(this.model.displayHostForBox(box))}<br>
+        ${box.sourceKind === 'nova-cdc' ? `<span class="muted">Nova host: ${escapeHTML(box.novaHost || box.host || '')} · libvirt host basis: ${escapeHTML(box.libvirtHost || '')}</span><br>` : ''}
+        Current box: ${escapeHTML(formatDateTime(displayStart))} → ${escapeHTML(box.openEnded ? 'now' : formatDateTime(boxRenderEnd(box)))}<br>
+        ${cdcDelayText}
+        Latest CDC/sample: ${escapeHTML(formatDateTime(box.latestQueried))}<br>
         Boundary: ${escapeHTML(formatDateTime(box.start))}<br>
         ${escapeHTML(box.prevValue)} (${escapeHTML(box.prevSrc || 'unknown')}) → ${escapeHTML(box.step || 'pre')} → ${escapeHTML(box.transitionValue || box.value)} (${escapeHTML(box.src || 'unknown')})<br>
         Queried samples: ${box.samples.length}
@@ -1497,13 +2143,13 @@
       this.tooltip.style.left = `${Math.min(window.innerWidth - 480, event.clientX + 14)}px`;
       this.tooltip.style.top = `${event.clientY + 14}px`;
       const payloadSummary = summarizeRawPayload(rawEvent.payload);
-      const decodedSummary = prettyRawEventSummary(rawEvent);
+      const decodedSummary = rawEventColumnText(rawEvent, 'summary');
       this.tooltip.innerHTML = `
         <strong class="raw-event-title">Raw libvirt event</strong> <span class="muted">${escapeHTML(rawEvent.eventName || 'event')}</span><br>
         VM: ${escapeHTML(bestVMLabel(rawEvent))}<br>
         Host: ${escapeHTML(rawEvent.host)}<br>
         Time: ${escapeHTML(formatDateTime(rawEvent.time))}<br>
-        ${decodedSummary ? `Summary: ${escapeHTML(decodedSummary)}<br>` : ''}
+        ${decodedSummary ? `Event type: ${escapeHTML(decodedSummary)}<br>` : ''}
         ${decodedSummary && rawEvent.summary && decodedSummary !== rawEvent.summary ? `<span class="muted">Raw: ${escapeHTML(rawEvent.summary)}</span><br>` : ''}
         ${rawEvent.callbackType ? `Callback: ${escapeHTML(rawEvent.callbackType)}<br>` : ''}
         ${payloadSummary ? `Payload: ${escapeHTML(payloadSummary)}<br>` : ''}
@@ -1544,21 +2190,52 @@
   const renderer = new TimelineRenderer(els.canvas, els.tooltip, model);
   let source = null;
   let rawEventSource = null;
+  let novaEventSource = null;
   const heartbeatQueue = [];
+  const novaInstanceQueue = [];
   let heartbeatDrainScheduled = false;
+  let novaInstanceDrainScheduled = false;
+  let rememberedCDCHostBasis = 'nova';
+  let connectionGeneration = 0;
+  let connectionState = 'disconnected';
+  let connectingSlowTimer = 0;
+  let connectionTimeoutTimer = 0;
+  let activeConnection = null;
   const rawLibvirtEvents = [];
 
   els.appVersion.textContent = appVersion;
   console.info('dashboard app version', appVersion);
 
-  els.connect.addEventListener('click', () => connect(realStreamURL(), realRawEventURL()));
-  els.fake.addEventListener('click', () => connect('/api/fake/stream?n=50', '/api/fake/libvirt-events'));
-  els.grouping.addEventListener('change', () => {
-    renderer.remapColumnWidthsForGrouping(els.grouping.value);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      novaCDCDelayMeasurementPausedUntil = Number.POSITIVE_INFINITY;
+      return;
+    }
+    novaCDCDelayMeasurementPausedUntil = Date.now() + novaCDCDelayVisibilityGraceMs;
+  });
+
+  els.connect.addEventListener('click', () => {
+    if (connectionState === 'connected') {
+      if (els.autoconnect) els.autoconnect.checked = false;
+      disconnectClient('disconnected');
+      return;
+    }
+    if (els.autoconnect) els.autoconnect.checked = true;
+    startConnection(realStreamURL(), realRawEventURL(), realNovaInstanceURL(), { clearData: false });
+  });
+  els.fake.addEventListener('click', () => {
+    if (els.autoconnect) els.autoconnect.checked = true;
+    startConnection('/api/fake/stream?n=50', '/api/fake/libvirt-events', '', { clearData: true });
+  });
+  els.grouping.addEventListener('change', () => setGroupingMode(els.grouping.value));
+  els.groupingCycle?.addEventListener('click', () => cycleGroupingMode());
+  els.hostBasis.addEventListener('change', () => {
+    if (isCDCField(els.field.value)) rememberedCDCHostBasis = novaHostBasis();
     renderer.invalidate();
     renderRawEventLog();
   });
   els.field.addEventListener('change', () => {
+    syncHostBasisControl();
     renderer.invalidate();
     renderRawEventLog();
   });
@@ -1567,6 +2244,41 @@
     renderRawEventLog();
   });
   els.follow.addEventListener('change', () => renderer.setFollow(els.follow.checked));
+  els.autoconnect?.addEventListener('change', () => {
+    if (!els.autoconnect.checked && connectionState === 'connecting') disconnectClient('disconnected');
+  });
+  els.smoothNow?.addEventListener('change', () => renderer.invalidate());
+  els.details?.addEventListener('change', () => {
+    if (!detailsEnabled()) renderer.clearSelection();
+    renderer.invalidate();
+    renderRawEventLog();
+  });
+  els.detailOptions?.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    toggleDetailOptionsPopover();
+  });
+  els.detailOptionsPopover?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    const presetButton = event.target.closest('[data-detail-preset]');
+    if (presetButton) {
+      event.preventDefault();
+      applyDetailPreset(presetButton.dataset.detailPreset);
+    }
+  });
+  for (const input of detailOptionInputs()) {
+    input.addEventListener('change', () => {
+      renderer.invalidate();
+      renderRawEventLog();
+    });
+  }
+  document.addEventListener('click', () => closeDetailOptionsPopover());
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeDetailOptionsPopover();
+  });
+  window.addEventListener('resize', () => {
+    if (!els.detailOptionsPopover?.hidden) positionDetailOptionsPopover();
+  }, { passive: true });
   els.rawEvents.addEventListener('change', () => reconnectRawEvents());
   els.fit.addEventListener('click', () => renderer.fitData());
   els.reset.addEventListener('click', () => renderer.resetZoom());
@@ -1581,7 +2293,9 @@
     }
   });
 
-  connect(realStreamURL(), realRawEventURL());
+  syncHostBasisControl();
+  updateConnectButton('disconnected');
+  if (els.autoconnect?.checked) startConnection(realStreamURL(), realRawEventURL(), realNovaInstanceURL(), { clearData: false });
 
   function realStreamURL() {
     const context = els.context.value.trim() || 'cc-b0-qa-de-1';
@@ -1593,21 +2307,160 @@
     return `/api/${encodeURIComponent(context)}/libvirt-events`;
   }
 
-  function connect(url, rawURL) {
-    if (source) source.close();
-    if (rawEventSource) rawEventSource.close();
-    rawEventSource = null;
-    heartbeatQueue.length = 0;
-    heartbeatDrainScheduled = false;
-    rawLibvirtEvents.length = 0;
-    model.clearRawLibvirtEvents();
+  function realNovaInstanceURL() {
+    const context = cdcContextForUIContext(els.context.value.trim() || 'cc-b0-qa-de-1');
+    return `/api/${encodeURIComponent(context)}/nova-instances`;
+  }
+
+  function cdcContextForUIContext(context) {
+    if (context.startsWith('cc-b0-')) return context.slice('cc-b0-'.length);
+    if (context.startsWith('cc-d0-')) return context.slice('cc-d0-'.length);
+    return context;
+  }
+
+  function setGroupingMode(mode) {
+    const next = groupingModes.includes(mode) ? mode : groupingModes[0];
+    if (els.grouping.value !== next) els.grouping.value = next;
+    renderer.remapColumnWidthsForGrouping(next);
+    renderer.invalidate();
     renderRawEventLog();
-    model.clear();
+  }
+
+  function cycleGroupingMode() {
+    if (renderer.switchGroupingKeepingSelection()) return;
+    const currentIndex = groupingModes.indexOf(els.grouping.value);
+    const next = groupingModes[(currentIndex + 1 + groupingModes.length) % groupingModes.length];
+    setGroupingMode(next);
+  }
+
+  function novaHostBasis() {
+    return els.hostBasis?.value === 'libvirt' ? 'libvirt' : 'nova';
+  }
+
+  function isCDCField(field) {
+    return String(field || '').startsWith('nova.');
+  }
+
+  function isLibvirtField(field) {
+    return field === 'status' || field === 'xmlHash';
+  }
+
+  function detailsEnabled() {
+    return Boolean(els.details?.checked);
+  }
+
+  function detailOptionInputs() {
+    return Array.from(els.detailOptionsPopover?.querySelectorAll('[data-detail-field]') || []);
+  }
+
+  function enabledDetailFields() {
+    const selected = new Set(detailOptionInputs()
+      .filter((input) => input.checked)
+      .map((input) => input.dataset.detailField));
+    return detailObservationFields.filter((field) => selected.has(field));
+  }
+
+  function toggleDetailOptionsPopover() {
+    if (!els.detailOptionsPopover || !els.detailOptions) return;
+    if (els.detailOptionsPopover.hidden) {
+      openDetailOptionsPopover();
+    } else {
+      closeDetailOptionsPopover();
+    }
+  }
+
+  function openDetailOptionsPopover() {
+    if (!els.detailOptionsPopover || !els.detailOptions) return;
+    els.detailOptionsPopover.hidden = false;
+    els.detailOptions.setAttribute('aria-expanded', 'true');
+    positionDetailOptionsPopover();
+  }
+
+  function closeDetailOptionsPopover() {
+    if (!els.detailOptionsPopover || els.detailOptionsPopover.hidden) return;
+    els.detailOptionsPopover.hidden = true;
+    els.detailOptions?.setAttribute('aria-expanded', 'false');
+  }
+
+  function positionDetailOptionsPopover() {
+    if (!els.detailOptionsPopover || !els.detailOptions) return;
+    const toolbar = els.detailOptions.closest('.toolbar');
+    const toolbarRect = toolbar?.getBoundingClientRect();
+    const buttonRect = els.detailOptions.getBoundingClientRect();
+    if (!toolbarRect) return;
+    const popoverWidth = els.detailOptionsPopover.offsetWidth || 256;
+    const left = clamp(buttonRect.left - toolbarRect.left, 0, Math.max(0, toolbarRect.width - popoverWidth - 8));
+    const top = buttonRect.bottom - toolbarRect.top + 6;
+    els.detailOptionsPopover.style.left = `${Math.round(left)}px`;
+    els.detailOptionsPopover.style.top = `${Math.round(top)}px`;
+  }
+
+  function applyDetailPreset(name) {
+    const preset = new Set(detailPresetFields[name] || []);
+    for (const input of detailOptionInputs()) {
+      input.checked = preset.has(input.dataset.detailField);
+    }
+    renderer.invalidate();
+    renderRawEventLog();
+  }
+
+  function syncHostBasisControl() {
+    if (!els.hostBasis) return;
+    if (isCDCField(els.field.value)) {
+      els.hostBasis.disabled = false;
+      els.hostBasis.value = rememberedCDCHostBasis;
+      els.hostBasis.title = 'Choose which host identity Nova CDC observations use for lane placement.';
+      return;
+    }
+    els.hostBasis.disabled = true;
+    els.hostBasis.value = 'libvirt';
+    els.hostBasis.title = 'Heartbeat observations always use the libvirt-reported host.';
+  }
+
+  function startConnection(url, rawURL, novaURL, options = {}) {
+    const generation = ++connectionGeneration;
+    closeEventSources({ markNovaDisconnect: true });
+    activeConnection = { url, rawURL, novaURL };
+    heartbeatQueue.length = 0;
+    novaInstanceQueue.length = 0;
+    heartbeatDrainScheduled = false;
+    novaInstanceDrainScheduled = false;
+    if (options.clearData) {
+      rawLibvirtEvents.length = 0;
+      model.clearRawLibvirtEvents();
+      model.clear();
+      renderRawEventLog();
+    }
     renderer.invalidate();
     setConnection(false, `connecting ${url}`);
+    updateConnectButton('connecting');
+    connectingSlowTimer = window.setTimeout(() => {
+      if (generation === connectionGeneration && connectionState === 'connecting') {
+        els.connect.textContent = 'connecting…';
+        els.connect.classList.add('connecting');
+      }
+    }, 500);
+    connectionTimeoutTimer = window.setTimeout(() => {
+      if (generation !== connectionGeneration || connectionState !== 'connecting') return;
+      closeEventSources({ markNovaDisconnect: true });
+      activeConnection = null;
+      setConnection(false, `connection timeout: ${url}`);
+      updateConnectButton('disconnected');
+      renderer.invalidate();
+    }, 15000);
+
     source = new EventSource(url);
-    source.addEventListener('open', () => setConnection(true, url));
-    source.addEventListener('error', () => setConnection(false, `connection issue: ${url}`));
+    source.addEventListener('open', () => {
+      if (generation !== connectionGeneration) return;
+      clearConnectionTimers();
+      setConnection(true, url);
+      updateConnectButton('connected');
+    });
+    source.addEventListener('error', () => {
+      if (generation !== connectionGeneration) return;
+      setConnection(false, `connection issue: ${url}`);
+      if (!els.autoconnect?.checked) disconnectClient('disconnected');
+    });
     source.addEventListener('meta', (event) => {
       console.info('stream meta', JSON.parse(event.data));
     });
@@ -1623,6 +2476,57 @@
     if (els.rawEvents.checked && rawURL) {
       connectRawEvents(rawURL);
     }
+    if (novaURL) {
+      connectNovaInstances(novaURL);
+    }
+  }
+
+  function disconnectClient(message) {
+    ++connectionGeneration;
+    clearConnectionTimers();
+    closeEventSources({ markNovaDisconnect: true });
+    activeConnection = null;
+    heartbeatQueue.length = 0;
+    novaInstanceQueue.length = 0;
+    heartbeatDrainScheduled = false;
+    novaInstanceDrainScheduled = false;
+    setConnection(false, message || 'disconnected');
+    updateConnectButton('disconnected');
+    renderer.invalidate();
+  }
+
+  function closeEventSources(options = {}) {
+    if (source) source.close();
+    if (rawEventSource) rawEventSource.close();
+    if (novaEventSource) novaEventSource.close();
+    source = null;
+    rawEventSource = null;
+    novaEventSource = null;
+    if (options.markNovaDisconnect && model.noteNovaConnection(false)) renderer.invalidate();
+  }
+
+  function clearConnectionTimers() {
+    if (connectingSlowTimer) window.clearTimeout(connectingSlowTimer);
+    if (connectionTimeoutTimer) window.clearTimeout(connectionTimeoutTimer);
+    connectingSlowTimer = 0;
+    connectionTimeoutTimer = 0;
+  }
+
+  function updateConnectButton(state) {
+    connectionState = state;
+    els.connect.classList.toggle('connecting', state === 'connecting');
+    if (state === 'connected') {
+      els.connect.disabled = false;
+      els.connect.textContent = 'Disconnect';
+      return;
+    }
+    if (state === 'connecting') {
+      els.connect.disabled = true;
+      els.connect.textContent = 'Connect';
+      return;
+    }
+    els.connect.disabled = false;
+    els.connect.textContent = 'Connect';
   }
 
   function reconnectRawEvents() {
@@ -1632,8 +2536,9 @@
     model.clearRawLibvirtEvents();
     renderer.invalidate();
     renderRawEventLog();
-    if (!els.rawEvents.checked) return;
-    const rawURL = source && source.url && source.url.includes('/api/fake/') ? '/api/fake/libvirt-events' : realRawEventURL();
+    if (!els.rawEvents.checked || !activeConnection) return;
+    const rawURL = activeConnection.rawURL;
+    if (!rawURL) return;
     connectRawEvents(rawURL);
   }
 
@@ -1651,6 +2556,26 @@
     });
     rawEventSource.addEventListener('error', (event) => {
       if (event.data) console.error('raw libvirt event stream error', event.data);
+    });
+  }
+
+  function connectNovaInstances(url) {
+    novaEventSource = new EventSource(url);
+    novaEventSource.addEventListener('open', () => {
+      model.novaConnectionUp = true;
+    });
+    novaEventSource.addEventListener('meta', (event) => {
+      console.info('nova instance stream meta', JSON.parse(event.data));
+    });
+    novaEventSource.addEventListener('nova-instance', (event) => {
+      enqueueNovaInstanceData(event.data);
+    });
+    novaEventSource.addEventListener('nova-instances', (event) => {
+      enqueueNovaInstanceData(event.data);
+    });
+    novaEventSource.addEventListener('error', (event) => {
+      if (event.data) console.error('nova instance stream error', event.data);
+      if (model.noteNovaConnection(false)) renderer.invalidate();
     });
   }
 
@@ -1814,6 +2739,132 @@
 
     if (changed) renderer.invalidate();
     if (heartbeatQueue.length > 0) scheduleHeartbeatDrain();
+  }
+
+  function enqueueNovaInstanceData(data) {
+    novaInstanceQueue.push(data);
+    scheduleNovaInstanceDrain();
+  }
+
+  function scheduleNovaInstanceDrain() {
+    if (novaInstanceDrainScheduled) return;
+    novaInstanceDrainScheduled = true;
+    requestAnimationFrame(() => drainNovaInstanceQueue());
+  }
+
+  function drainNovaInstanceQueue() {
+    novaInstanceDrainScheduled = false;
+    const deadline = performance.now() + 8;
+    let changed = false;
+
+    while (novaInstanceQueue.length > 0 && performance.now() < deadline) {
+      const entry = novaInstanceQueue.shift();
+      const payload = typeof entry === 'string' ? JSON.parse(entry) : entry;
+      if (Array.isArray(payload)) {
+        let index = 0;
+        for (; index < payload.length && performance.now() < deadline; index++) {
+          model.ingestNovaInstance(payload[index]);
+          changed = true;
+        }
+        if (index >= payload.length && payload.length > 0 && payload.every((item) => item?.snapshot)) {
+          model.finishNovaReconnectSnapshot();
+        }
+        if (index < payload.length) {
+          novaInstanceQueue.unshift(payload.slice(index));
+          break;
+        }
+      } else {
+        model.ingestNovaInstance(payload);
+        if (payload?.snapshot) model.finishNovaReconnectSnapshot();
+        changed = true;
+      }
+    }
+
+    if (changed) renderer.invalidate();
+    if (novaInstanceQueue.length > 0) scheduleNovaInstanceDrain();
+  }
+
+  function novaObservationRecord(field, event) {
+    const after = event.after || event;
+    const before = event.before || null;
+    const value = novaObservationValue(field, after, event);
+    if (value === '') return null;
+    const prevValue = before ? novaObservationValue(field, before, event) : 'unknown';
+    const observed = event.snapshot ? new Date().toISOString() : novaObservationTime(event, after);
+    const queried = observed;
+    const prevObserved = event.snapshot
+      ? (formatNovaTime(after.updatedAt || event.updatedAt) || observed)
+      : (before ? (formatNovaTime(before.updatedAt) || observed) : observed);
+    const changed = before && prevValue !== value;
+    return {
+      value,
+      queried,
+      observed,
+      src: event.snapshot ? 'nova-snapshot' : 'nova-cdc',
+      step: changed ? 'post' : 'pre',
+      prevValue: prevValue || 'unknown',
+      prevSrc: before ? 'nova-cdc' : 'nova-snapshot',
+      prevQueried: prevObserved,
+      prevObserved,
+    };
+  }
+
+  function novaObservationValue(field, row, event) {
+    if (!row && event) row = event;
+    if (!row) return '';
+    if (field === 'nova.vm_state') return String(row.vmState || row.vm_state || 'unknown');
+    if (field === 'nova.task_state') return String(row.taskState || row.task_state || 'none');
+    if (field === 'nova.power_state') return novaPowerStateLabel(row.powerState ?? row.power_state);
+    if (field === 'nova.host') return String(row.host || row.node || event?.hypervisor || event?.host || 'unknown-host');
+    return '';
+  }
+
+  function novaObservationTime(event, row) {
+    return event.observed || formatNovaTime(row?.updatedAt || row?.updated_at || event.updatedAt) || new Date().toISOString();
+  }
+
+  function novaRemovalTime(event) {
+    const row = event.after || event.before || event;
+    return parseTime(event.observed || formatNovaTime(row?.deletedAt || row?.deleted_at || row?.updatedAt || row?.updated_at || event.updatedAt)) || Date.now();
+  }
+
+  function novaEventRemoved(event) {
+    if (event?.removed) return true;
+    const row = event?.after || event;
+    if (!row) return false;
+    const deleted = Number(row.deleted ?? row.Deleted ?? 0);
+    return Boolean(
+      deleted ||
+      row.deletedAt || row.deleted_at ||
+      row.terminatedAt || row.terminated_at ||
+      String(row.vmState || row.vm_state || '').toLowerCase() === 'deleted'
+    );
+  }
+
+  function formatNovaTime(value) {
+    if (!value) return '';
+    const text = String(value);
+    const mysql = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:\.(\d+))?$/.exec(text);
+    if (mysql) {
+      const millis = mysql[3] ? `.${mysql[3].slice(0, 3).padEnd(3, '0')}` : '';
+      return `${mysql[1]}T${mysql[2]}${millis}Z`;
+    }
+    const parsed = Date.parse(text);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : '';
+  }
+
+  function novaPowerStateLabel(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return 'unknown';
+    const label = {
+      0: 'nostate',
+      1: 'running',
+      3: 'paused',
+      4: 'shutdown',
+      6: 'crashed',
+      7: 'suspended',
+    }[number] || 'unknown';
+    return `${number} ${label}`;
   }
 
   function setConnection(connected, text) {
@@ -2062,8 +3113,15 @@
     return box.novaName || box.vmName || box.vmUUID || box.objectName || 'unknown-vm';
   }
 
+  function observationLabel(field) {
+    return observationLabels.get(field) || field || 'observation';
+  }
+
   function colorFor(field, value) {
     if (field === 'status') return statusColors.get(value) || statusColors.get('invalid');
+    if (field === 'nova.vm_state') return novaVMStateColors.get(value) || novaVMStateColors.get('unknown');
+    if (field === 'nova.power_state') return novaPowerStateColors.get(value) || novaPowerStateColors.get('unknown');
+    if (field === 'nova.task_state' && value === 'none') return '#667085';
     return hashColor(value || 'unknown');
   }
 
@@ -2071,8 +3129,23 @@
     return box.start;
   }
 
+  function boxRenderEnd(box) {
+    if (box.openEnded) return Date.now();
+    if (Number.isFinite(box.openUntil)) return box.openUntil;
+    return box.latestQueried;
+  }
+
+  function boxSolidEnd(box, cdcDelayMs) {
+    const renderEnd = boxRenderEnd(box);
+    if (!(box.openEnded && box.sourceKind === 'nova-cdc')) return renderEnd;
+    const delayedNow = Date.now() - clamp(cdcDelayMs, 0, novaCDCDelayMaxMs);
+    const latestConfirmed = Number.isFinite(box.latestQueried) ? box.latestQueried : boxDisplayStart(box);
+    return clamp(Math.max(delayedNow, latestConfirmed), boxDisplayStart(box), renderEnd);
+  }
+
   function boxOpacity(box) {
     if (box.field === 'status' && box.value === 'gone') return 0.42;
+    if (box.field === 'nova.task_state' && box.value === 'none') return 0.58;
     return 1;
   }
 
@@ -2125,8 +3198,22 @@
     });
   }
 
+  function formatShortDuration(ms) {
+    if (!Number.isFinite(ms)) return 'unknown';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+    return `${(ms / 60_000).toFixed(1)}m`;
+  }
+
   function clamp(value, min, max) {
     return Math.max(min, Math.min(max, value));
+  }
+
+  function wheelDeltaToPixels(delta, mode) {
+    if (!Number.isFinite(delta)) return 0;
+    if (mode === WheelEvent.DOM_DELTA_LINE) return delta * 16;
+    if (mode === WheelEvent.DOM_DELTA_PAGE) return delta * window.innerHeight;
+    return delta;
   }
 
   function roundRect(ctx, x, y, w, h, r) {
@@ -2151,6 +3238,17 @@
     ctx.fill();
     ctx.lineWidth = 1.2;
     ctx.strokeStyle = '#07111f';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawCDCUpdateBar(ctx, x, y, height) {
+    ctx.save();
+    ctx.strokeStyle = 'rgb(255 255 255 / 68%)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(Math.round(x) + .5, y + 2);
+    ctx.lineTo(Math.round(x) + .5, y + height - 2);
     ctx.stroke();
     ctx.restore();
   }

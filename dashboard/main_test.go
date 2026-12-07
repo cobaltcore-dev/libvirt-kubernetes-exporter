@@ -124,6 +124,67 @@ func TestSafePathToken(t *testing.T) {
 	}
 }
 
+func TestHeartbeatContextAllowed(t *testing.T) {
+	cfg := config{heartbeatCluster: "cc-b0-qa-de-1"}
+	for _, value := range []string{"cc-b0-qa-de-1", "cc-d0-qa-de-1"} {
+		if !heartbeatContextAllowed(cfg, value) {
+			t.Errorf("expected %q to be allowed", value)
+		}
+	}
+	for _, value := range []string{"qa-de-1", "cc-b1-qa-de-1", "prod", "fake"} {
+		if heartbeatContextAllowed(cfg, value) {
+			t.Errorf("expected %q to be rejected", value)
+		}
+	}
+}
+
+func TestCDCContextAllowed(t *testing.T) {
+	cfg := config{cdcCluster: "qa-de-1"}
+	if !cdcContextAllowed(cfg, "qa-de-1") {
+		t.Fatal("expected qa-de-1 to be allowed")
+	}
+	for _, value := range []string{"cc-b0-qa-de-1", "cc-d0-qa-de-1", "prod", "fake"} {
+		if cdcContextAllowed(cfg, value) {
+			t.Errorf("expected %q to be rejected", value)
+		}
+	}
+}
+
+func TestCDCBaseURLListen(t *testing.T) {
+	host, port, err := cdcBaseURLListen("http://127.0.0.1:18000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host != "127.0.0.1" || port != 18000 {
+		t.Fatalf("got %s:%d, want 127.0.0.1:18000", host, port)
+	}
+	for _, value := range []string{"https://127.0.0.1:8000", "http://127.0.0.1", "http://127.0.0.1:8000/cdc"} {
+		if _, _, err := cdcBaseURLListen(value); err == nil {
+			t.Errorf("expected %q to be rejected", value)
+		}
+	}
+}
+
+func TestParseNovaInstanceSnapshotTSVSkipsWrapperNoise(t *testing.T) {
+	rows, err := parseNovaInstanceSnapshotTSV("Syncing kubeconfig /tmp/config with registry\n" +
+		"bed2049e-6a45-4449-88c5-16601c6a9e90\ti748122-tmp-03\ti748122-tmp-03\tnode002-bb088\tnode002-bb088\tnode007-bb088\tqa-de-1b\tactive\tNULL\t1\t2026-12-07 12:30:18\t0\tNULL\tNULL\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(rows))
+	}
+	if rows[0].UUID != "bed2049e-6a45-4449-88c5-16601c6a9e90" {
+		t.Errorf("uuid = %q", rows[0].UUID)
+	}
+	if rows[0].TaskState != "" {
+		t.Errorf("task_state = %q, want empty", rows[0].TaskState)
+	}
+	if rows[0].PowerState != 1 {
+		t.Errorf("power_state = %d", rows[0].PowerState)
+	}
+}
+
 func TestMakeFakeDomainsStartsNearNow(t *testing.T) {
 	now := time.Date(2026, 12, 4, 19, 15, 0, 0, time.UTC)
 	domains := makeFakeDomains(25, now)

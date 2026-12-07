@@ -74,6 +74,13 @@ live in metadata/labels, not in a spec.
   cannot be recomputed from the representation. Consumers cross-check currency by
   comparing the heartbeat's `xmlHash` against this stored hash.
 
+When a previously observed domain disappears and is retained as `gone`, the
+operator closes the last concrete XML-hash observation by setting both the data
+CRD's `status.xmlHash` and the heartbeat's `status.xmlHash.value` to `unknown`.
+The old concrete hash remains available as the heartbeat record's `prevValue` for
+the just-closed window. `status.domainXML` is omitted for the retained `gone`
+record because there is no current libvirt XML document to expose.
+
 > **Code divergence.** The current code stores the parsed XML representation under
 > `status.domainXML` and stores the raw XML hash under `status.xmlHash`; the
 > broader structured representation is still evolving

@@ -203,14 +203,24 @@ func TestCRDCouplingVerificationPattern(t *testing.T) {
 	}
 
 	domain.Status.Update(types.StateGone, now, now, types.SourcePoll)
+	domain.XMLHash.Update("unknown", now, now, types.SourcePoll)
 	deletedAt := now
 	domain.DeletedAt = &deletedAt
 
 	dataCRDGone := DomainToLibvirtDomain(domain)
 	heartbeatCRDGone := DomainToHeartbeat(domain, "10s")
 
+	if dataCRDGone.Status.XMLHash != "unknown" {
+		t.Errorf("expected gone data CRD XMLHash unknown, got %s", dataCRDGone.Status.XMLHash)
+	}
+	if heartbeatCRDGone.Status.XMLHash.Value != "unknown" {
+		t.Errorf("expected gone heartbeat XMLHash unknown, got %s", heartbeatCRDGone.Status.XMLHash.Value)
+	}
+	if heartbeatCRDGone.Status.XMLHash.PrevValue != "current-hash" {
+		t.Errorf("expected heartbeat XMLHash prevValue current-hash, got %s", heartbeatCRDGone.Status.XMLHash.PrevValue)
+	}
 	if dataCRDGone.Status.XMLHash != heartbeatCRDGone.Status.XMLHash.Value {
-		t.Error("hash should still match even when state is gone")
+		t.Error("hash sentinel should still match even when state is gone")
 	}
 
 	if heartbeatCRDGone.Status.Status.Value != "gone" {

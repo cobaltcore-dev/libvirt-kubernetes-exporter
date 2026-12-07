@@ -496,6 +496,61 @@ func TestTrackerDeletedVMRetention(t *testing.T) {
 	}
 }
 
+func TestTrackerDeleteTerminatesXMLHashObservation(t *testing.T) {
+	updateCh := make(chan types.Update, 10)
+	tracker := NewTracker("test-host", updateCh)
+
+	now := time.Now()
+	deleteTime := now.Add(5 * time.Second)
+
+	tracker.processObservation(types.Observation{
+		UUID:     "uuid-001",
+		Name:     "test-vm",
+		State:    types.StateRunning,
+		XMLHash:  "hash-v1",
+		XML:      "<domain><name>test-vm</name></domain>",
+		Queried:  now,
+		Observed: now,
+		Source:   types.SourcePoll,
+	})
+	<-updateCh // drain create
+
+	tracker.processObservation(types.Observation{
+		UUID:      "uuid-001",
+		IsDeleted: true,
+		Queried:   deleteTime,
+		Observed:  deleteTime,
+		Source:    types.SourcePoll,
+	})
+
+	select {
+	case update := <-updateCh:
+		if update.Type != types.UpdateDataChanged {
+			t.Errorf("expected UpdateDataChanged, got %v", update.Type)
+		}
+		if update.Domain.Status.Value != types.StateGone {
+			t.Errorf("expected StateGone, got %v", update.Domain.Status.Value)
+		}
+		if update.Domain.XMLHash.Value != goneXMLHashValue {
+			t.Errorf("expected XMLHash %q, got %q", goneXMLHashValue, update.Domain.XMLHash.Value)
+		}
+		if update.Domain.XMLHash.PrevValue != "hash-v1" {
+			t.Errorf("expected XMLHash prevValue hash-v1, got %q", update.Domain.XMLHash.PrevValue)
+		}
+		if update.Domain.XMLHash.Step != types.StepPost {
+			t.Errorf("expected XMLHash step post, got %q", update.Domain.XMLHash.Step)
+		}
+		if !update.Domain.XMLHash.Observed.Equal(deleteTime) {
+			t.Errorf("expected XMLHash observed %v, got %v", deleteTime, update.Domain.XMLHash.Observed)
+		}
+		if update.Domain.XML != "" {
+			t.Errorf("expected stale XML to be cleared on delete, got %q", update.Domain.XML)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Error("expected update not received")
+	}
+}
+
 func TestTrackerDeletedVMReappears(t *testing.T) {
 	updateCh := make(chan types.Update, 10)
 	tracker := NewTracker("test-host", updateCh)

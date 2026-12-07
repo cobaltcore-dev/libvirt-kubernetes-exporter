@@ -30,22 +30,43 @@ SPDX-License-Identifier: Apache-2.0
       Context
       <input id="contextInput" value="cc-b0-qa-de-1" spellcheck="false">
     </label>
-    <button id="connectButton">Connect</button>
+    <div class="connection-control">
+      <label class="checkbox autoconnect-checkbox">
+        <input id="autoconnectCheckbox" type="checkbox" checked>
+        autoconnect
+      </label>
+      <button id="connectButton">Connect</button>
+    </div>
     <button id="fakeButton" title="Use generated local events instead of kubectl">Fake data</button>
 
-    <label>
-      Grouping
+    <div class="field-control grouping-control">
+      <div class="control-title-row">
+        <label for="groupingSelect">Grouping</label>
+        <button id="groupingCycleButton" class="mini-button grouping-cycle-button" type="button" title="Cycle grouping mode">⟳</button>
+      </div>
       <select id="groupingSelect">
         <option value="vm-host">VM row → host lanes</option>
         <option value="host-vm">Host row → VM lanes</option>
       </select>
-    </label>
+    </div>
 
     <label>
       Observation
       <select id="fieldSelect">
-        <option value="status">status</option>
-        <option value="xmlHash">xmlHash</option>
+        <option value="status">libvirt status</option>
+        <option value="xmlHash">libvirt xmlHash</option>
+        <option value="nova.vm_state">nova vm_state</option>
+        <option value="nova.task_state">nova task_state</option>
+        <option value="nova.power_state">nova power_state</option>
+        <option value="nova.host">nova host</option>
+      </select>
+    </label>
+
+    <label>
+      Host source
+      <select id="hostBasisSelect">
+        <option value="nova" selected>nova.host lanes</option>
+        <option value="libvirt">libvirt host lanes</option>
       </select>
     </label>
 
@@ -54,15 +75,45 @@ SPDX-License-Identifier: Apache-2.0
       <input id="filterInput" placeholder="uuid, instance name, nova name" spellcheck="false">
     </label>
 
-    <label class="checkbox">
-      <input id="followCheckbox" type="checkbox" checked>
-      autoscroll / follow now
-    </label>
+    <div class="toggle-grid" aria-label="timeline toggles">
+      <label class="checkbox">
+        <input id="followCheckbox" type="checkbox" checked>
+        autoscroll / follow now
+      </label>
 
-    <label class="checkbox">
-      <input id="rawEventsCheckbox" type="checkbox" checked>
-      raw libvirt events
-    </label>
+      <label class="checkbox">
+        <input id="smoothNowCheckbox" type="checkbox" checked>
+        smooth now line
+      </label>
+
+      <div class="checkbox-with-action">
+        <label class="checkbox">
+          <input id="detailsCheckbox" type="checkbox">
+          enable details
+        </label>
+        <button id="detailOptionsButton" class="mini-button" type="button" aria-haspopup="dialog" aria-expanded="false">Details…</button>
+      </div>
+
+      <label class="checkbox">
+        <input id="rawEventsCheckbox" type="checkbox" checked>
+        raw libvirt events
+      </label>
+    </div>
+
+    <div id="detailOptionsPopover" class="details-popover" hidden role="dialog" aria-label="Detail observations">
+      <div class="details-popover-title">Detail observations</div>
+      <label><input type="checkbox" data-detail-field="status" checked> libvirt status</label>
+      <label><input type="checkbox" data-detail-field="xmlHash"> libvirt xmlHash</label>
+      <label><input type="checkbox" data-detail-field="nova.vm_state" checked> Nova vm_state</label>
+      <label><input type="checkbox" data-detail-field="nova.task_state" checked> Nova task_state</label>
+      <label><input type="checkbox" data-detail-field="nova.power_state" checked> Nova power_state</label>
+      <label><input type="checkbox" data-detail-field="nova.host" checked> Nova host</label>
+      <div class="details-presets" aria-label="detail presets">
+        <button type="button" data-detail-preset="minimal">minimal</button>
+        <button type="button" data-detail-preset="migration">migration</button>
+        <button type="button" data-detail-preset="all">all</button>
+      </div>
+    </div>
 
     <button id="fitButton">Fit data</button>
     <button id="resetButton">Reset zoom</button>
@@ -75,7 +126,7 @@ SPDX-License-Identifier: Apache-2.0
     <span><strong id="laneCount">0</strong> lanes</span>
     <span id="rangeText">no data</span>
     <span id="appVersion"></span>
-    <span class="hint">Wheel: zoom · drag: pan · autoscroll keeps the right edge near current time</span>
+    <span class="hint">Wheel: zoom · horizontal trackpad: pan · drag: pan · autoscroll follows now</span>
   </section>
 
   <main class="canvas-shell">

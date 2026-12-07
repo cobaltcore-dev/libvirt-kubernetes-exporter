@@ -22,6 +22,8 @@ import (
 
 var logger = logging.For("tracker")
 
+const goneXMLHashValue = "unknown"
+
 // EventCallback is called when domain state changes (for SSE broadcasting).
 type EventCallback func(eventType string, domain *types.DomainState)
 
@@ -335,6 +337,10 @@ func (t *Tracker) processDelete(obs types.Observation) {
 	now := obs.Observed
 	existing.DeletedAt = &now
 	existing.Status.Update(types.StateGone, obs.Queried, obs.Observed, obs.Source)
+	if existing.XMLHash.IsSet() {
+		existing.XMLHash.Update(goneXMLHashValue, obs.Queried, obs.Observed, obs.Source)
+		existing.XML = ""
+	}
 	t.version++
 	existing.Version = t.version
 

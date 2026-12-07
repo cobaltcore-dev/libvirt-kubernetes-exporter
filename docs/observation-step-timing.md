@@ -109,6 +109,13 @@ relative to the heartbeat TTL and expected controller write latency. In particul
 `prevValue` should not validate data across an arbitrarily long `step: pre`
 window.
 
+When a domain disappears and is retained as `gone`, the operator also transitions
+the XML-hash observation to `unknown`. This closes the previous concrete hash in
+the same way as any other value change: `xmlHash.prevValue` owns the closed
+pre-deletion window, while `xmlHash.value: unknown` is the current value from the
+gone observation onward. Consumers should not treat the previous concrete hash as
+current after that transition.
+
 ## Why both `queried` and `observed` matter
 
 Polling has two times:
