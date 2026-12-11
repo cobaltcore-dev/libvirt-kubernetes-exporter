@@ -83,6 +83,11 @@ type Config struct {
 	// TracingDir is the directory for trace files.
 	TracingDir string `yaml:"tracingDir"`
 
+	// Profiling
+	// PprofBindAddress is the TCP address used by controller-runtime's pprof server.
+	// Empty or "0" disables pprof.
+	PprofBindAddress string `yaml:"pprofBindAddress"`
+
 	// Logging
 	// LogLevel sets the log verbosity: debug, info, warn, or error.
 	LogLevel string `yaml:"logLevel"`
@@ -111,6 +116,7 @@ func DefaultConfig() *Config {
 		RawLibvirtEventsMaxNoteBytes: 8192,
 		TracingEnabled:               false,
 		TracingDir:                   "./traces",
+		PprofBindAddress:             "",
 		LogLevel:                     "info",
 	}
 }
@@ -170,6 +176,8 @@ func (c *Config) BindFlags(fs *flag.FlagSet) {
 		"Write raw libvirt diagnostic events as Kubernetes Events")
 	fs.StringVar(&c.RawLibvirtEventsNamespace, "raw-libvirt-events-namespace", c.RawLibvirtEventsNamespace,
 		"Namespace for raw libvirt Kubernetes Events")
+	fs.StringVar(&c.PprofBindAddress, "pprof-bind-address", c.PprofBindAddress,
+		"TCP address for pprof endpoints (empty or 0 disables pprof)")
 }
 
 // Validate checks configuration for errors.

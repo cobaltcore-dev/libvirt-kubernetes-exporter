@@ -123,6 +123,7 @@ func newWithRestConfig(cfg *config.Config, restCfg *rest.Config, skipNameValidat
 		Metrics: metricsserver.Options{
 			BindAddress: "0",
 		},
+		PprofBindAddress: cfg.PprofBindAddress,
 		Controller: ctrlconfig.Controller{
 			SkipNameValidation: &skipNameValidation,
 		},

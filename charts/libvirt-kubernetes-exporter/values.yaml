@@ -36,12 +36,18 @@ config:
   heartbeatWriteRate: 20
   # Domain write controller parallelism
   domainWriteWorkers: 16
-  rawLibvirtEventsEnabled: false
+  # TODO: change this back after development
+  rawLibvirtEventsEnabled: true
   rawLibvirtEventsNamespace: ""
   rawLibvirtEventsMaxNoteBytes: 8192
   # Tracing
   tracingEnabled: false
   tracingDir: "./traces"
+
+pprof:
+  # TODO: change this back after development
+  enabled: true
+  bindAddress: "127.0.0.1:6060"
 
 # Inject a fake-libvirtd sidecar for local development.
 # When enabled, the socket volume switches from hostPath to emptyDir.
