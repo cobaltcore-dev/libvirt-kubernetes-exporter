@@ -19,3 +19,6 @@ rules:
       - {{ printf "%s/status" (include "libvirt-kubernetes-exporter.libvirtDomainResource" .) | quote }}
       - {{ printf "%s/status" (include "libvirt-kubernetes-exporter.libvirtDomainHeartbeatResource" .) | quote }}
     verbs: ["get", "update", "patch"]
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create"]
