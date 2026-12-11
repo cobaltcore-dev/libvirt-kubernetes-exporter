@@ -11,12 +11,15 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	ctrlevent "sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -25,6 +28,7 @@ import (
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/internal/config"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/internal/controllers"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/internal/logging"
+	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/crdmeta"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/exporter"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/libvirt"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/state"
@@ -107,6 +111,8 @@ func newWithRestConfig(cfg *config.Config, restCfg *rest.Config, skipNameValidat
 	// otherwise reject re-registering the same names.
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme: scheme,
+		Cache:  managerCacheOptions(cfg.Hostname),
+		Client: managerClientOptions(),
 		Metrics: metricsserver.Options{
 			BindAddress: "0",
 		},
@@ -153,6 +159,30 @@ func newWithRestConfig(cfg *config.Config, restCfg *rest.Config, skipNameValidat
 		exporter:      exp,
 		manager:       mgr,
 	}, nil
+}
+
+func managerCacheOptions(hostname string) ctrlcache.Options {
+	return ctrlcache.Options{
+		ByObject: map[ctrlclient.Object]ctrlcache.ByObject{
+			&v1alpha1.LibvirtDomain{}: {
+				Label: labels.SelectorFromSet(labels.Set{
+					crdmeta.LabelHost(): hostname,
+				}),
+			},
+		},
+	}
+}
+
+func managerClientOptions() ctrlclient.Options {
+	return ctrlclient.Options{
+		Cache: &ctrlclient.CacheOptions{
+			// The informer cache is host-label filtered to avoid every exporter pod
+			// retaining all cluster-scoped LibvirtDomain CRDs. Reads stay live so write
+			// and drift correction logic can still see existing objects if their labels
+			// were externally corrupted and no longer match the cache selector.
+			DisableFor: []ctrlclient.Object{&v1alpha1.LibvirtDomain{}},
+		},
+	}
 }
 
 // NewWithExporter creates an operator with a custom exporter client (for testing).
