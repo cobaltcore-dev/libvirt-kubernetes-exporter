@@ -216,6 +216,14 @@ func TestCRDCouplingVerificationPattern(t *testing.T) {
 	if heartbeatCRDGone.Status.Status.Value != "gone" {
 		t.Errorf("expected heartbeat status to be gone, got %s", heartbeatCRDGone.Status.Status.Value)
 	}
+
+	if dataCRDGone.Labels[crdmeta.LabelState()] != "gone" {
+		t.Errorf("expected state label gone on domain CRD, got %s", dataCRDGone.Labels[crdmeta.LabelState()])
+	}
+
+	if heartbeatCRDGone.Labels[crdmeta.LabelState()] != "gone" {
+		t.Errorf("expected state label gone on heartbeat CRD, got %s", heartbeatCRDGone.Labels[crdmeta.LabelState()])
+	}
 }
 
 func TestHeartbeatObservedTime(t *testing.T) {
