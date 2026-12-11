@@ -267,9 +267,10 @@ func DomainToHeartbeat(d *types.DomainState, ttl string) *LibvirtDomainHeartbeat
 
 func domainLabels(d *types.DomainState) map[string]string {
 	labels := map[string]string{
-		crdmeta.LabelHost(): d.Host,
-		crdmeta.LabelUUID(): d.UUID,
-		crdmeta.LabelName(): d.Name,
+		crdmeta.LabelHost():  d.Host,
+		crdmeta.LabelUUID():  d.UUID,
+		crdmeta.LabelName():  d.Name,
+		crdmeta.LabelState(): d.Status.Value.String(),
 	}
 	setLabelIfValid(labels, crdmeta.LabelNovaName(), d.NovaMetadata.Name)
 	setLabelIfValid(labels, crdmeta.LabelNovaFlavor(), d.NovaMetadata.Flavor)

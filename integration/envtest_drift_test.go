@@ -50,6 +50,12 @@ func TestEnvtest_DeletedCRDRecreated(t *testing.T) {
 	uuid := env.addDomain(t, rawUUID, "vm-recreate")
 
 	env.waitForDomainStatus(t, uuid, "running", 10*time.Second)
+	// The drift controller intentionally ignores very new domains for a short
+	// grace period so it does not race the domain-write controller while create
+	// and status writes are still settling through the API server and informer
+	// cache. Delete after that window so this test covers external deletion of
+	// an established CRD.
+	time.Sleep(3 * time.Second)
 
 	// Delete the CRD externally.
 	name := "test-host-" + uuid
