@@ -8,8 +8,111 @@ import (
 	"testing"
 	"time"
 
+	golibvirt "github.com/digitalocean/go-libvirt"
+
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/types"
 )
+
+// These tests intentionally cover migration-relevant lifecycle sequences rather
+// than mirroring the whole libvirt lifecycle enum table. The Started/Migrated
+// interpretation is still an exporter-side judgement: validate it against the
+// libvirt API contract in the upstream libvirt source code and the
+// cloud-hypervisor driver event emission before treating it as fully settled.
+func TestLifecycleEventStateLiveMigrationDestinationSequence(t *testing.T) {
+	tests := []struct {
+		name   string
+		event  golibvirt.DomainEventType
+		detail int32
+		want   types.LibvirtState
+	}{
+		{
+			name:   "receive started is not yet running",
+			event:  golibvirt.DomainEventStarted,
+			detail: int32(golibvirt.DomainEventStartedMigrated),
+			want:   types.StatePaused,
+		},
+		{
+			name:   "resume migrated completes destination",
+			event:  golibvirt.DomainEventResumed,
+			detail: int32(golibvirt.DomainEventResumedMigrated),
+			want:   types.StateRunning,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state, deleted := lifecycleEventState(int32(tc.event), tc.detail)
+			if deleted {
+				t.Fatal("live migration destination event should not be a delete observation")
+			}
+			if state != tc.want {
+				t.Fatalf("lifecycleEventState(%v, %d) = %s, want %s", tc.event, tc.detail, state, tc.want)
+			}
+		})
+	}
+}
+
+func TestLifecycleEventStateLiveMigrationSourceSequence(t *testing.T) {
+	tests := []struct {
+		name   string
+		event  golibvirt.DomainEventType
+		detail int32
+		want   types.LibvirtState
+	}{
+		{
+			name:   "suspend migrated pauses source",
+			event:  golibvirt.DomainEventSuspended,
+			detail: int32(golibvirt.DomainEventSuspendedMigrated),
+			want:   types.StatePaused,
+		},
+		{
+			name:   "stop migrated shuts off source",
+			event:  golibvirt.DomainEventStopped,
+			detail: int32(golibvirt.DomainEventStoppedMigrated),
+			want:   types.StateShutoff,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state, deleted := lifecycleEventState(int32(tc.event), tc.detail)
+			if deleted {
+				t.Fatal("live migration source event should not be a delete observation")
+			}
+			if state != tc.want {
+				t.Fatalf("lifecycleEventState(%v, %d) = %s, want %s", tc.event, tc.detail, state, tc.want)
+			}
+		})
+	}
+}
+
+func TestLifecycleEventStateStartedNonMigrationDetailsStayRunning(t *testing.T) {
+	tests := []struct {
+		name   string
+		detail golibvirt.DomainEventStartedDetailType
+	}{
+		{name: "booted", detail: golibvirt.DomainEventStartedBooted},
+		{name: "restored", detail: golibvirt.DomainEventStartedRestored},
+		{name: "from snapshot", detail: golibvirt.DomainEventStartedFromSnapshot},
+		{name: "wakeup", detail: golibvirt.DomainEventStartedWakeup},
+		{name: "recreated", detail: golibvirt.DomainEventStartedRecreated},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state, deleted := lifecycleEventState(
+				int32(golibvirt.DomainEventStarted),
+				int32(tc.detail),
+			)
+			if deleted {
+				t.Fatal("started event should not be a delete observation")
+			}
+			if state != types.StateRunning {
+				t.Fatalf("started detail %v state = %s, want %s", tc.detail, state, types.StateRunning)
+			}
+		})
+	}
+}
 
 func TestDetectMissing(t *testing.T) {
 	obsCh := make(chan types.Observation, 10)
