@@ -192,12 +192,15 @@ type DomainJSON struct {
 
 // ObservedJSON represents an observed value with timestamps.
 type ObservedJSON struct {
-	Value       any    `json:"value"`
-	Queried     string `json:"queried"`
-	Observed    string `json:"observed"`
-	Source      string `json:"source"`
-	PrevValue   any    `json:"prevValue,omitempty"`
-	PrevQueried string `json:"prevQueried,omitempty"`
+	Value        any    `json:"value"`
+	Queried      string `json:"queried"`
+	Observed     string `json:"observed"`
+	Source       string `json:"source"`
+	Step         string `json:"step"`
+	PrevValue    any    `json:"prevValue,omitempty"`
+	PrevSource   string `json:"prevSource,omitempty"`
+	PrevQueried  string `json:"prevQueried,omitempty"`
+	PrevObserved string `json:"prevObserved,omitempty"`
 }
 
 func domainToJSON(d *types.DomainState) DomainJSON {
@@ -212,20 +215,8 @@ func domainToJSON(d *types.DomainState) DomainJSON {
 		Host:      d.Host,
 		State:     d.Status.Value.String(),
 		StateCode: int(d.Status.Value),
-		Status: ObservedJSON{
-			Value:       d.Status.Value.String(),
-			Queried:     d.Status.Queried.Format(time.RFC3339Nano),
-			Observed:    d.Status.Observed.Format(time.RFC3339Nano),
-			Source:      string(d.Status.Src),
-			PrevValue:   d.Status.PrevValue.String(),
-			PrevQueried: formatTimeOrEmpty(d.Status.PrevQueried),
-		},
-		XMLHash: ObservedJSON{
-			Value:    d.XMLHash.Value,
-			Queried:  formatTimeOrEmpty(d.XMLHash.Queried),
-			Observed: formatTimeOrEmpty(d.XMLHash.Observed),
-			Source:   string(d.XMLHash.Src),
-		},
+		Status:    observedStateToJSON(d.Status),
+		XMLHash:   observedStringToJSON(d.XMLHash),
 		MaxMemKB:  d.MaxMem,
 		MemoryKB:  d.Memory,
 		VCPUs:     d.NrVirtCPU,
@@ -234,6 +225,53 @@ func domainToJSON(d *types.DomainState) DomainJSON {
 		DeletedAt: deletedAt,
 		Version:   d.Version,
 	}
+}
+
+func observedStateToJSON(v types.ObservedValue[types.LibvirtState]) ObservedJSON {
+	rec := ObservedJSON{
+		Value:    v.Value.String(),
+		Queried:  formatTimeOrEmpty(v.Queried),
+		Observed: formatTimeOrEmpty(v.Observed),
+		Source:   string(v.Src),
+		Step:     observedStep(v.Step),
+	}
+	if !v.PrevQueried.IsZero() {
+		rec.PrevValue = v.PrevValue.String()
+		if !v.PrevValueKnown {
+			rec.PrevValue = types.StateUnknown.String()
+		}
+		rec.PrevSource = string(v.PrevSrc)
+		rec.PrevQueried = formatTimeOrEmpty(v.PrevQueried)
+		rec.PrevObserved = formatTimeOrEmpty(v.PrevObserved)
+	}
+	return rec
+}
+
+func observedStringToJSON(v types.ObservedValue[string]) ObservedJSON {
+	rec := ObservedJSON{
+		Value:    v.Value,
+		Queried:  formatTimeOrEmpty(v.Queried),
+		Observed: formatTimeOrEmpty(v.Observed),
+		Source:   string(v.Src),
+		Step:     observedStep(v.Step),
+	}
+	if !v.PrevQueried.IsZero() {
+		rec.PrevValue = v.PrevValue
+		if !v.PrevValueKnown {
+			rec.PrevValue = string(types.SourceUnknown)
+		}
+		rec.PrevSource = string(v.PrevSrc)
+		rec.PrevQueried = formatTimeOrEmpty(v.PrevQueried)
+		rec.PrevObserved = formatTimeOrEmpty(v.PrevObserved)
+	}
+	return rec
+}
+
+func observedStep(step types.ObservationStep) string {
+	if step == "" {
+		return string(types.StepPre)
+	}
+	return string(step)
 }
 
 func formatTimeOrEmpty(t time.Time) string {

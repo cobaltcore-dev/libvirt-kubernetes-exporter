@@ -99,12 +99,15 @@ spec:
                     type: string
                   src:
                     type: string
+                  step:
+                    type: string
                   value:
                     type: string
                 required:
                 - observed
                 - queried
                 - src
+                - step
                 - value
                 type: object
               ttl:
@@ -128,12 +131,15 @@ spec:
                     type: string
                   src:
                     type: string
+                  step:
+                    type: string
                   value:
                     type: string
                 required:
                 - observed
                 - queried
                 - src
+                - step
                 - value
                 type: object
             required:
