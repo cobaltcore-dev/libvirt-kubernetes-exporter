@@ -55,11 +55,10 @@ later push the data CRDs toward a controller-style watch
 ### 2026-12 clarification: data changes also refresh heartbeat
 
 The heartbeat is the small validation record for the data CRD, not merely a
-periodic liveness tick. A data change therefore updates both paths: the slow data
-CRD is written because its content changed, and the heartbeat CRD is refreshed
-immediately so `status.status` and `status.xmlHash` expose the same transition
-without waiting for the next no-change heartbeat period. Periodic heartbeat
-updates are only the no-change case that extends the current time box.
+periodic liveness tick. Therefore a data change must refresh the heartbeat
+immediately so consumers can validate the new data hash without waiting for the
+next no-change heartbeat period. The operator fan-out that implements this is
+documented in [[0036-operator-fanout]].
 
 ## Alternatives rejected
 

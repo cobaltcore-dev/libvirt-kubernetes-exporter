@@ -27,8 +27,13 @@ place is `operator.Run`, which already wires all components together.
 ## Decision
 
 `operator.Run` starts a dedicated fan-out goroutine that reads from `updateCh`
-and routes by update type: `UpdateHeartbeat` goes to `heartbeatCh`; all other
-update types go to `updateEventCh` for the `DomainWriteController`.
+and routes by update type:
+
+- `UpdateCreated` goes to `updateEventCh` for the `DomainWriteController`.
+- `UpdateHeartbeat` goes to `heartbeatCh` for `Exporter.RunHeartbeats`.
+- `UpdateDataChanged` goes to both `updateEventCh` and `heartbeatCh`, so the
+  data CRD and its heartbeat validation record are refreshed in the same logical
+  transition.
 
 ```
 ┌──────────┐  obsCh   ┌──────────┐  updateCh  ┌─────────────┐
