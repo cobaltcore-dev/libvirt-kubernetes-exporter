@@ -349,6 +349,9 @@ func TestDrift_UnknownTracked_SetsGone(t *testing.T) {
 	if updated.Status.State != types.StateGone.String() {
 		t.Errorf("status.state = %q, want gone", updated.Status.State)
 	}
+	if updated.Labels[crdmeta.LabelState()] != types.StateGone.String() {
+		t.Errorf("state label = %q, want gone", updated.Labels[crdmeta.LabelState()])
+	}
 	if updated.Status.DeletedAt == "" {
 		t.Error("status.deletedAt should be set")
 	}

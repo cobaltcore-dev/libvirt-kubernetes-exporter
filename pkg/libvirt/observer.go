@@ -407,7 +407,7 @@ func (o *Observer) listenEvents(ctx context.Context) error {
 		}
 
 		obs := o.eventToObservation(l, event)
-		logger.Debug("received lifecycle event", "name", obs.Name, "uuid", obs.UUID, "state", obs.State, "deleted", obs.IsDeleted)
+		logger.Debug("received lifecycle event", "name", obs.Name, "uuid", obs.UUID, "state", obs.State, "deleted", obs.IsDeleted, "event", event.Event, "detail", event.Detail)
 		o.emit(ctx, obs)
 	}
 
@@ -425,27 +425,7 @@ func (o *Observer) eventToObservation(l *libvirt.Libvirt, event libvirt.DomainEv
 		Observed:      now,
 	}
 
-	// Map lifecycle event to state using go-libvirt typed constants.
-	switch libvirt.DomainEventType(event.Event) {
-	case libvirt.DomainEventDefined:
-		obs.State = types.StateShutoff
-	case libvirt.DomainEventUndefined:
-		obs.IsDeleted = true
-	case libvirt.DomainEventStarted:
-		obs.State = types.StateRunning
-	case libvirt.DomainEventSuspended:
-		obs.State = types.StatePaused
-	case libvirt.DomainEventResumed:
-		obs.State = types.StateRunning
-	case libvirt.DomainEventStopped:
-		obs.State = types.StateShutoff
-	case libvirt.DomainEventShutdown:
-		obs.State = types.StateShutdown
-	case libvirt.DomainEventPmsuspended:
-		obs.State = types.StatePMSuspended
-	case libvirt.DomainEventCrashed:
-		obs.State = types.StateCrashed
-	}
+	obs.State, obs.IsDeleted = lifecycleEventState(event.Event, event.Detail)
 
 	if !obs.IsDeleted {
 		obs.StateReasonCode = o.fetchStateReason(l, event.Dom)
@@ -453,6 +433,37 @@ func (o *Observer) eventToObservation(l *libvirt.Libvirt, event libvirt.DomainEv
 	}
 
 	return obs
+}
+
+func lifecycleEventState(event, detail int32) (types.LibvirtState, bool) {
+	switch libvirt.DomainEventType(event) {
+	case libvirt.DomainEventDefined:
+		return types.StateShutoff, false
+	case libvirt.DomainEventUndefined:
+		return types.StateNostate, true
+	case libvirt.DomainEventStarted:
+		if libvirt.DomainEventStartedDetailType(detail) == libvirt.DomainEventStartedMigrated {
+			// During incoming live migration libvirt reports "Started Migrated"
+			// before the later "Resumed Migrated" event. Treat that intermediate
+			// event as paused so we do not briefly report the destination as running.
+			return types.StatePaused, false
+		}
+		return types.StateRunning, false
+	case libvirt.DomainEventSuspended:
+		return types.StatePaused, false
+	case libvirt.DomainEventResumed:
+		return types.StateRunning, false
+	case libvirt.DomainEventStopped:
+		return types.StateShutoff, false
+	case libvirt.DomainEventShutdown:
+		return types.StateShutdown, false
+	case libvirt.DomainEventPmsuspended:
+		return types.StatePMSuspended, false
+	case libvirt.DomainEventCrashed:
+		return types.StateCrashed, false
+	default:
+		return types.StateNostate, false
+	}
 }
 
 // fetchStateReason calls DomainGetState and returns the reason code, or 0 on error.

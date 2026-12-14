@@ -50,6 +50,9 @@ func TestDomainToLibvirtDomain(t *testing.T) {
 	if crd.Status.State != "running" {
 		t.Errorf("expected state running, got %s", crd.Status.State)
 	}
+	if crd.Labels[crdmeta.LabelState()] != "running" {
+		t.Errorf("expected state label running, got %s", crd.Labels[crdmeta.LabelState()])
+	}
 	if crd.Status.NovaMetadata.Name != testNovaName {
 		t.Errorf("expected novaMetadata.name %s, got %s", testNovaName, crd.Status.NovaMetadata.Name)
 	}
@@ -108,6 +111,9 @@ func TestDomainToHeartbeat(t *testing.T) {
 
 	if heartbeat.Status.Status.Value != "paused" {
 		t.Errorf("expected status value paused, got %s", heartbeat.Status.Status.Value)
+	}
+	if heartbeat.Labels[crdmeta.LabelState()] != "paused" {
+		t.Errorf("expected state label paused, got %s", heartbeat.Labels[crdmeta.LabelState()])
 	}
 	if heartbeat.Status.XMLHash.Value != "hash-v2" {
 		t.Errorf("expected xmlHash value hash-v2, got %s", heartbeat.Status.XMLHash.Value)
@@ -209,6 +215,14 @@ func TestCRDCouplingVerificationPattern(t *testing.T) {
 
 	if heartbeatCRDGone.Status.Status.Value != "gone" {
 		t.Errorf("expected heartbeat status to be gone, got %s", heartbeatCRDGone.Status.Status.Value)
+	}
+
+	if dataCRDGone.Labels[crdmeta.LabelState()] != "gone" {
+		t.Errorf("expected state label gone on domain CRD, got %s", dataCRDGone.Labels[crdmeta.LabelState()])
+	}
+
+	if heartbeatCRDGone.Labels[crdmeta.LabelState()] != "gone" {
+		t.Errorf("expected state label gone on heartbeat CRD, got %s", heartbeatCRDGone.Labels[crdmeta.LabelState()])
 	}
 }
 

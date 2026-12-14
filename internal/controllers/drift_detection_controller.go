@@ -149,6 +149,17 @@ func (r *DriftDetectionController) Reconcile(ctx context.Context, req ctrl.Reque
 		// Tracker doesn't know this UUID after the first poll — the domain is gone
 		// or was never seen. Set state to gone, start the retention clock if not already
 		// set, and mark as potentially corrupted so consumers know the data may be stale.
+		if domain.Labels == nil {
+			domain.Labels = make(map[string]string)
+		}
+		if domain.Labels[crdmeta.LabelState()] != types.StateGone.String() {
+			labelPatch := client.MergeFrom(domain.DeepCopy())
+			domain.Labels[crdmeta.LabelState()] = types.StateGone.String()
+			if err := r.Patch(ctx, &domain, labelPatch); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+
 		needsPatch := false
 		patch := client.MergeFrom(domain.DeepCopy())
 

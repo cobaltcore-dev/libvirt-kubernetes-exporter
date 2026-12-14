@@ -66,6 +66,7 @@ that follow from it.
 | [0038](0038-config-validation-and-normalization-boundaries.md) | Define boundaries for config validation and normalization | open | 0034, 0036 |
 | [0039](0039-nova-metadata-labels-and-status.md) | Project Nova metadata as labels and data status | accepted | 0017, 0032, 0033 |
 | [0040](0040-migration-and-state-reason-status.md) | Migration and state-reason status via additional API calls | accepted | 0011, 0014, 0017 |
+| [0041](0041-keep-heartbeat-state-labels.md) | Keep heartbeat state labels despite duplicate watch events | accepted | 0017, 0021, 0039 |
 
 ## Index — packaging, CRD naming & dev deployments (0001–0009)
 
@@ -123,6 +124,9 @@ explains.
 0017 heartbeat/data split ─┬─▶ 0039 Nova metadata labels/status
 0032 UUID labels (open) ───┤
 0033 structured XML/Nova ──┘
+0017 heartbeat/data split ─┬─▶ 0041 keep heartbeat state labels
+0021 optimistic writes ────┤
+0039 Nova labels/status ───┘
 ```
 
 Runtime-status caveat: 0030 (conflict) and 0031 (stages 2–4) are

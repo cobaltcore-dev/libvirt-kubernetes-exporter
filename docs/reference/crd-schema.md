@@ -42,10 +42,12 @@ the intended shape.
 - **Resource name:** `$host-$uuid` (e.g. `node001-2bd0d57d-…`). Both CRDs are
   `Namespaced`.
 - **Labels** on both CRDs (prefix `libvirt.kvm.cloud.sap`):
-  `libvirt.kvm.cloud.sap/host`, `…/uuid`, `…/name`, and selected Nova metadata
-  labels `…/nova-name`, `…/nova-flavor`, `…/nova-project`, `…/nova-user` when the
-  values are valid Kubernetes label values. There is **no** `driver` label (that
-  was the old implementation).
+  `libvirt.kvm.cloud.sap/host`, `…/uuid`, `…/name`, `…/state`, and selected Nova
+  metadata labels `…/nova-name`, `…/nova-flavor`, `…/nova-project`, `…/nova-user`
+  when the values are valid Kubernetes label values. The `…/state` label mirrors
+  the current domain state string (`LibvirtDomain.status.state` /
+  `LibvirtDomainHeartbeat.status.status.value`). There is **no** `driver` label
+  (that was the old implementation).
 - **Ownership annotation** (written by the exporter on the heartbeat CRD,
   [ADR 0030](../decisions/0030-conflict-detection-ownership.md)):
   `operator.kvm.cloud.sap/owner`. Current code stamps the hostname; the intended
@@ -110,6 +112,7 @@ A representative `LibvirtDomainHeartbeat` object as the operator writes it today
       "libvirt.kvm.cloud.sap/host": "node001",
       "libvirt.kvm.cloud.sap/uuid": "2bd0d57d-873e-4ac6-bf0a-acc847f74f27",
       "libvirt.kvm.cloud.sap/name": "instance-2bd0d57d",
+      "libvirt.kvm.cloud.sap/state": "running",
       "libvirt.kvm.cloud.sap/nova-name": "example-instance",
       "libvirt.kvm.cloud.sap/nova-flavor": "m1.large",
       "libvirt.kvm.cloud.sap/nova-project": "example-project",

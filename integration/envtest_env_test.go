@@ -215,18 +215,25 @@ func (e *envtestEnv) waitForDomainGone(t *testing.T, uuid string, timeout time.D
 	t.Fatalf("domain CRD %q still exists after %v", name, timeout)
 }
 
-// waitForHeartbeat polls until the heartbeat CRD appears.
+// waitForHeartbeat polls until the heartbeat CRD appears with status. The
+// heartbeat uses a status subresource, so object creation and status persistence
+// are separate API writes. Waiting for the object alone can race test cleanup
+// against the exporter's UpdateStatus call.
 func (e *envtestEnv) waitForHeartbeat(t *testing.T, uuid string, timeout time.Duration) {
 	t.Helper()
 	name := "test-host-" + uuid
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		_, err := e.DynClient.Resource(heartbeatGVR2).Get(
+		obj, err := e.DynClient.Resource(heartbeatGVR2).Get(
 			context.Background(), name, metav1.GetOptions{})
 		if err == nil {
-			return
+			value, _, _ := unstructured.NestedString(obj.Object, "status", "status", "value")
+			observed, _, _ := unstructured.NestedString(obj.Object, "status", "observed")
+			if value != "" && observed != "" {
+				return
+			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("heartbeat CRD %q not found within %v", name, timeout)
+	t.Fatalf("heartbeat CRD %q did not get status within %v", name, timeout)
 }
