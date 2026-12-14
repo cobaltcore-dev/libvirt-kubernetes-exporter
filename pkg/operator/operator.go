@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -26,6 +27,7 @@ import (
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/internal/controllers"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/internal/logging"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/exporter"
+	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/k8sevents"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/libvirt"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/state"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/types"
@@ -50,10 +52,11 @@ type Operator struct {
 	updateCh      chan types.Update
 	updateEventCh chan ctrlevent.TypedGenericEvent[*types.Update]
 
-	observer *libvirt.Observer
-	tracker  *state.Tracker
-	exporter *exporter.Exporter
-	manager  ctrl.Manager
+	observer  *libvirt.Observer
+	tracker   *state.Tracker
+	exporter  *exporter.Exporter
+	rawEvents *libvirt.RawEventBridge
+	manager   ctrl.Manager
 }
 
 // New creates a new operator with the given configuration.
@@ -99,6 +102,16 @@ func newWithRestConfig(cfg *config.Config, restCfg *rest.Config, skipNameValidat
 		HeartbeatTTL:       heartbeatTTL(cfg),
 		HeartbeatWriteRate: cfg.HeartbeatWriteRate,
 	})
+
+	var rawEvents *libvirt.RawEventBridge
+	if cfg.RawLibvirtEventsEnabled {
+		clientset, err := kubernetes.NewForConfig(restCfg)
+		if err != nil {
+			return nil, fmt.Errorf("create kubernetes client: %w", err)
+		}
+		writer := k8sevents.NewWriter(clientset, cfg.RawLibvirtEventsNamespace, cfg.RawLibvirtEventsMaxNoteBytes)
+		rawEvents = libvirt.NewRawEventBridge(cfg.LibvirtSocket, cfg.LibvirtURI, cfg.Hostname, writer)
+	}
 
 	// To log controller-runtime output via slog, ctrl.SetLogger must be called
 	// before New() so it picks up the configured handler.
@@ -151,6 +164,7 @@ func newWithRestConfig(cfg *config.Config, restCfg *rest.Config, skipNameValidat
 		observer:      observer,
 		tracker:       tracker,
 		exporter:      exp,
+		rawEvents:     rawEvents,
 		manager:       mgr,
 	}, nil
 }
@@ -225,6 +239,14 @@ func (o *Operator) Run(ctx context.Context) error {
 			errCh <- fmt.Errorf("observer: %w", err)
 		}
 	})
+
+	if o.rawEvents != nil {
+		wg.Go(func() {
+			if err := o.rawEvents.Run(ctx); err != nil && ctx.Err() == nil {
+				errCh <- fmt.Errorf("raw libvirt events: %w", err)
+			}
+		})
+	}
 
 	wg.Go(func() {
 		if err := o.tracker.Run(ctx, o.obsCh); err != nil && ctx.Err() == nil {
