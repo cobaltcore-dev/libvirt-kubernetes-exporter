@@ -72,6 +72,11 @@ type Config struct {
 	// TracingDir is the directory for trace files.
 	TracingDir string `yaml:"tracingDir"`
 
+	// Profiling
+	// PprofBindAddress is the TCP address used by controller-runtime's pprof server.
+	// Empty or "0" disables pprof.
+	PprofBindAddress string `yaml:"pprofBindAddress"`
+
 	// Logging
 	// LogLevel sets the log verbosity: debug, info, warn, or error.
 	LogLevel string `yaml:"logLevel"`
@@ -98,6 +103,7 @@ func DefaultConfig() *Config {
 		DomainWriteWorkers:   16,
 		TracingEnabled:       false,
 		TracingDir:           "./traces",
+		PprofBindAddress:     "",
 		LogLevel:             "info",
 	}
 }
@@ -150,6 +156,8 @@ func (c *Config) BindFlags(fs *flag.FlagSet) {
 		"Discard poll observation if event arrived within this duration")
 	fs.DurationVar(&c.DeletedRetention, "deleted-retention", c.DeletedRetention,
 		"How long to retain the CRD for a deleted VM (StateGone) before removing it from Kubernetes")
+	fs.StringVar(&c.PprofBindAddress, "pprof-bind-address", c.PprofBindAddress,
+		"TCP address for pprof endpoints (empty or 0 disables pprof)")
 }
 
 // Validate checks configuration for errors.

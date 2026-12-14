@@ -40,6 +40,10 @@ config:
   tracingEnabled: false
   tracingDir: "./traces"
 
+pprof:
+  enabled: false
+  bindAddress: "127.0.0.1:6060"
+
 # Inject a fake-libvirtd sidecar for local development.
 # When enabled, the socket volume switches from hostPath to emptyDir.
 fakeLibvirt:

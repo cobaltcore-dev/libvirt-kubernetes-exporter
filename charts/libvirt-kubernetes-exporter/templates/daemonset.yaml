@@ -47,6 +47,9 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --config=/etc/operator/config.yaml
+            {{- if .Values.pprof.enabled }}
+            - --pprof-bind-address={{ .Values.pprof.bindAddress }}
+            {{- end }}
           env:
             - name: HOSTNAME
               valueFrom:
