@@ -11,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/api/v1alpha1"
@@ -224,5 +225,26 @@ func TestRetention_ExactBoundary(t *testing.T) {
 	gone := &v1alpha1.LibvirtDomain{}
 	if err := c.Get(context.Background(), k8stypes.NamespacedName{Name: crdName}, gone); err == nil {
 		t.Error("CRD should have been deleted at the retention boundary")
+	}
+}
+
+// -- predicate tests ----------------------------------------------------------
+
+// TestRetentionPredicate_CreateFiltered verifies that Create events are always
+// rejected — newly created CRDs are never gone.
+func TestRetentionPredicate_CreateFiltered(t *testing.T) {
+	p := retentionPredicate()
+	if p.Create(event.CreateEvent{Object: &v1alpha1.LibvirtDomain{}}) {
+		t.Error("Create event should be filtered out")
+	}
+}
+
+// TestRetentionPredicate_DeleteFiltered verifies that Delete events are always
+// rejected — the retention requeue handles NotFound gracefully, and recreation
+// of a manually deleted live-VM CRD is the drift controller's responsibility.
+func TestRetentionPredicate_DeleteFiltered(t *testing.T) {
+	p := retentionPredicate()
+	if p.Delete(event.DeleteEvent{Object: &v1alpha1.LibvirtDomain{}}) {
+		t.Error("Delete event should be filtered out")
 	}
 }

@@ -12,6 +12,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/api/v1alpha1"
@@ -184,30 +185,6 @@ func TestDrift_CRDMissing_NotTracked(t *testing.T) {
 	}
 	if result.RequeueAfter != 0 {
 		t.Errorf("expected empty Result for not-tracked missing CRD, got %+v", result)
-	}
-}
-
-// TestDrift_NewCRDSkipped verifies that a CRD created very recently is skipped
-// to allow the domain-write controller to finish its status write.
-func TestDrift_NewCRDSkipped(t *testing.T) {
-	uuid := "aaaabbbb-cccc-dddd-eeee-000000000005"
-	crdName := "test-host-" + uuid
-	domain := domainFixture(uuid, "vm-brand-new")
-
-	// CRD exists but was just created.
-	crd := v1alpha1.DomainToLibvirtDomain(domain)
-	crd.CreationTimestamp = metav1.Time{Time: time.Now()} // just now
-
-	tracker := &fakeTracker{ready: true, domains: map[string]*types.DomainState{uuid: domain}}
-	inv := newFakeInvalidator()
-	r := newDriftCtrl(buildClient(crd), tracker, inv)
-
-	result, err := r.Reconcile(context.Background(), driftReq(crdName))
-	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
-	}
-	if result.RequeueAfter != driftDetectionDelay {
-		t.Errorf("RequeueAfter = %v, want %v (grace period for new CRD)", result.RequeueAfter, driftDetectionDelay)
 	}
 }
 
@@ -520,5 +497,17 @@ func TestStatusEqual_LastChangedIgnored(t *testing.T) {
 	b.LastChanged = "2099-01-01T00:00:00.000000Z"
 	if !statusEqual(a, b) {
 		t.Error("LastChanged difference should not cause statusEqual to return false")
+	}
+}
+
+// -- predicate tests ----------------------------------------------------------
+
+// TestDriftPredicate_CreateFiltered verifies that Create events are always
+// rejected — the domain-write controller writes status in a separate patch after
+// creation, so reacting to Create would trigger a spurious drift correction.
+func TestDriftPredicate_CreateFiltered(t *testing.T) {
+	p := driftPredicate()
+	if p.Create(event.CreateEvent{Object: &v1alpha1.LibvirtDomain{}}) {
+		t.Error("Create event should be filtered out")
 	}
 }

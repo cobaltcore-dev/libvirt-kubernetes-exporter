@@ -13,7 +13,10 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"libvirt.org/go/libvirtxml"
 
@@ -128,14 +131,6 @@ func (r *DriftDetectionController) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	// Skip drift correction for very recently created CRDs — the domain-write controller
-	// writes spec and status in two separate calls, so the drift controller may see the
-	// CRD before the status write completes. driftDetectionDelay covers API server latency
-	// plus informer cache sync lag in congested clusters.
-	if time.Since(domain.CreationTimestamp.Time) < driftDetectionDelay {
-		return ctrl.Result{RequeueAfter: driftDetectionDelay}, nil
-	}
-
 	// CRD exists — derive UUID from the immutable object name rather than labels,
 	// which a user could modify.
 	uuid := crdmeta.UUIDFromName(req.Name)
@@ -222,9 +217,20 @@ func (r *DriftDetectionController) Reconcile(ctx context.Context, req ctrl.Reque
 
 func (r *DriftDetectionController) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.LibvirtDomain{}).
+		For(&v1alpha1.LibvirtDomain{}, builder.WithPredicates(driftPredicate())).
 		Named("drift-detection").
 		Complete(r)
+}
+
+// driftPredicate filters out Create events: the domain-write controller always
+// writes status in a separate patch after the initial Create, so the CRD is
+// never fully populated at Create time. Reacting to Create would always trigger
+// a spurious drift correction before the status patch lands. Delete and Update
+// events still flow through — Delete routes to the NotFound path in Reconcile.
+func driftPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return false },
+	}
 }
 
 // statusEqual compares the user-visible fields of LibvirtDomainStatus.
