@@ -25,6 +25,13 @@ githubWorkflow:
     queries: security-extended
   license:
     enabled: true
+  pushContainerToGhcr:
+    enabled: true
+    platforms: "linux/amd64,linux/arm64"
+    tagStrategy:
+      - semver
+  pushHelmChartToGhcr:
+    path: charts/libvirt-kubernetes-exporter
 
 coverageTest:
   only: '/internal'
