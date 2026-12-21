@@ -161,6 +161,10 @@ linters:
       enable-all: true
     nolintlint:
       require-specific: true
+    modernize:
+      disable:
+        # omitzero requires removing omitempty tags in kubernetes api struct types which are nested, which is interpreted by controller-gen and breaks the CRDs.
+        - omitzero
     perfsprint:
       # modernize generates nicer fix code
       concat-loop: false

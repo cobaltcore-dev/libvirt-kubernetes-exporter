@@ -2,7 +2,7 @@ metadata:
   url: https://github.com/cobaltcore-dev/libvirt-kubernetes-exporter
 
 binaries:
-  - name: libvirt--kubernetes-exporter
+  - name: libvirt-kubernetes-exporter
     fromPackage: ./cmd/operator
 
 golang:
@@ -22,8 +22,12 @@ githubWorkflow:
       - ubuntu-latest
   securityChecks:
     enabled: true
+    queries: security-extended
   license:
     enabled: true
+
+coverageTest:
+  only: '/internal'
 
 reuse:
     annotations:
@@ -33,9 +37,7 @@ reuse:
         SPDX-FileCopyrightText: "cobaltcore-dev contributors"
         SPDX-License-Identifier: Apache-2.0
 
-controllerGen:
-  enabled: false
-
+# nix defaults to true, disable explicitly
 nix:
   enabled: false
 
