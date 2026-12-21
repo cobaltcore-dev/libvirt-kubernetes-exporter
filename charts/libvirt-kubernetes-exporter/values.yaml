@@ -67,3 +67,19 @@ affinity: {}
 
 podAnnotations: {}
 podLabels: {}
+
+validator:
+  enabled: true
+  image:
+    # repository must be set at install time when validator is enabled
+    repository: ""
+    # Defaults to .Chart.AppVersion when empty
+    tag: ""
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi

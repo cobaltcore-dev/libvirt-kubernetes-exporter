@@ -18,3 +18,10 @@ config:
 nodeSelector: null
 tolerations: []
 affinity: {}
+
+validator:
+  enabled: true
+  image:
+    repository: libvirt-validator-dev
+    tag: latest
+    pullPolicy: Never
