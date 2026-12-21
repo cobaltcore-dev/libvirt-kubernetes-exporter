@@ -252,6 +252,16 @@ func (o *Operator) Run(ctx context.Context) error {
 					continue
 				}
 				toDomain, toHeartbeat := routesForUpdate(upd.Type)
+				// Domain is written before heartbeat so the validator sees a consistent
+				// lvd whenever it reads a new lvdhb xmlHash, minimising the transition
+				// grace window needed.
+				if toDomain && o.updateEventCh != nil {
+					select {
+					case o.updateEventCh <- ctrlevent.TypedGenericEvent[*types.Update]{Object: &upd}:
+					case <-ctx.Done():
+						return
+					}
+				}
 				if toHeartbeat {
 					select {
 					case heartbeatCh <- upd:
@@ -259,13 +269,6 @@ func (o *Operator) Run(ctx context.Context) error {
 						return
 					default:
 						logger.Warn("dropping heartbeat update because heartbeat queue is full", "uuid", upd.Domain.UUID)
-					}
-				}
-				if toDomain && o.updateEventCh != nil {
-					select {
-					case o.updateEventCh <- ctrlevent.TypedGenericEvent[*types.Update]{Object: &upd}:
-					case <-ctx.Done():
-						return
 					}
 				}
 			}
