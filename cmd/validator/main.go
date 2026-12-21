@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,8 +33,14 @@ func init() {
 }
 
 func main() {
-	var logLevel string
+	var (
+		logLevel               string
+		heartbeatCheckInterval time.Duration
+		heartbeatGrace         time.Duration
+	)
 	flag.StringVar(&logLevel, "log-level", "info", "Log verbosity: debug, info, warn, or error")
+	flag.DurationVar(&heartbeatCheckInterval, "heartbeat-check-interval", 10*time.Second, "How often to scan for silent heartbeats")
+	flag.DurationVar(&heartbeatGrace, "heartbeat-grace", 5*time.Second, "Grace period added to each heartbeat TTL before declaring it stale")
 	flag.Parse()
 
 	logging.Setup(os.Stderr, logLevel)
@@ -60,7 +67,9 @@ func main() {
 	}
 
 	if err := (&controllers.ValidatorController{
-		Client: mgr.GetClient(),
+		Client:                 mgr.GetClient(),
+		HeartbeatCheckInterval: heartbeatCheckInterval,
+		HeartbeatGrace:         heartbeatGrace,
 	}).SetupWithManager(mgr); err != nil {
 		slog.Error("setup validator controller", "err", err)
 		os.Exit(1)

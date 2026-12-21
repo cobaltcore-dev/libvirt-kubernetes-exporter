@@ -67,6 +67,8 @@ spec:
           imagePullPolicy: {{ .Values.validator.image.pullPolicy }}
           args:
             - --log-level={{ .Values.config.logLevel }}
+            - --heartbeat-check-interval={{ .Values.validator.heartbeatCheckInterval }}
+            - --heartbeat-grace={{ .Values.validator.heartbeatGrace }}
           {{- if .Values.crdSuffix }}
           env:
             - name: CRD_SUFFIX

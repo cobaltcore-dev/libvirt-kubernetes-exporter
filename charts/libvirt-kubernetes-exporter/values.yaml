@@ -76,6 +76,10 @@ validator:
     # Defaults to .Chart.AppVersion when empty
     tag: ""
     pullPolicy: IfNotPresent
+  # How often to scan all heartbeats for silence (should be well below the heartbeat TTL)
+  heartbeatCheckInterval: 10s
+  # Grace period added to each heartbeat's TTL before declaring it stale
+  heartbeatGrace: 2s
   resources:
     requests:
       cpu: 10m
