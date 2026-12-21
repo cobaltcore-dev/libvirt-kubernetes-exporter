@@ -24,6 +24,8 @@ func TestEnvtest_DriftCorrected(t *testing.T) {
 	// Wait for the CRD to be created and reach running state.
 	env.waitForDomainStatus(t, uuid, "running", 10*time.Second)
 
+	time.Sleep(1 * time.Second)
+
 	// Tamper the status via a direct JSON merge-patch to the status subresource.
 	name := "test-host-" + uuid
 	patch := []byte(`{"status":{"state":"tampered","stateCode":99}}`)

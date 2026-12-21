@@ -9,7 +9,10 @@ import (
 	"time"
 
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/api/v1alpha1"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/internal/logging"
@@ -69,7 +72,18 @@ func (r *DeleteRetentionController) Reconcile(ctx context.Context, req ctrl.Requ
 
 func (r *DeleteRetentionController) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.LibvirtDomain{}).
+		For(&v1alpha1.LibvirtDomain{}, builder.WithPredicates(retentionPredicate())).
 		Named("delete-retention").
 		Complete(r)
+}
+
+// Create events are skipped — newly created CRDs are never in the gone state.
+// Delete events are skipped — the pending retention requeue handles NotFound
+// gracefully, and recreation of a manually deleted CRD whose VM is still alive
+// is the drift detection controller's responsibility.
+func retentionPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return false },
+		DeleteFunc: func(event.DeleteEvent) bool { return false },
+	}
 }
