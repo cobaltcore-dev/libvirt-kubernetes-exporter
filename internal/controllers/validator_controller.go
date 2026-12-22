@@ -5,8 +5,10 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -16,12 +18,16 @@ import (
 
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/api/v1alpha1"
 	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/internal/logging"
+	"github.com/cobaltcore-dev/libvirt-kubernetes-exporter/pkg/crdmeta"
 )
 
 var validatorLogger = logging.For("validator")
 
 // +kubebuilder:rbac:groups=kvm.cloud.sap,resources=libvirtdomainheartbeats,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kvm.cloud.sap,resources=libvirtdomains,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kvm.cloud.sap,resources=libvirtdomains/status,verbs=patch
+
+const validatorFieldOwner = "libvirt-kubernetes-validator"
 
 // ValidatorController reconciles LibvirtDomainHeartbeat objects and checks
 // whether the matching LibvirtDomain is fresh and consistent.
@@ -31,12 +37,170 @@ type ValidatorController struct {
 	HeartbeatCheckInterval time.Duration
 	// HeartbeatGrace is added to each heartbeat's TTL before declaring it stale.
 	HeartbeatGrace time.Duration
+	// TransitionGrace is the window after a hash change during which a mismatch
+	// between lvdhb.xmlHash and lvd.xmlHash is tolerated (write-race window).
+	TransitionGrace time.Duration
 }
 
 func (r *ValidatorController) Reconcile(ctx context.Context, req reconcile.Request) (ctrl.Result, error) {
 	validatorLogger.Debug("reconcile", "name", req.Name)
-	// TODO: validation logic
+
+	var hb v1alpha1.LibvirtDomainHeartbeat
+	if err := r.Get(ctx, req.NamespacedName, &hb); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	condition, err := r.validate(ctx, &hb)
+	if err != nil {
+		validatorLogger.Error("reconcile: validation failed", "name", req.Name, "err", err)
+		return ctrl.Result{}, err
+	}
+	if condition == nil {
+		validatorLogger.Warn("reconcile: no condition to apply, skipping", "name", req.Name)
+		return ctrl.Result{}, nil
+	}
+	condition.ObservedGeneration = hb.Generation
+
+	// SSA is idempotent — the API server treats an unchanged payload as a no-op,
+	// so no diffing is needed before patching.
+	if err := r.applyCondition(ctx, req.Name, hb.Namespace, *condition); err != nil {
+		return ctrl.Result{}, err
+	}
 	return ctrl.Result{}, nil
+}
+
+// validate derives the Consistent condition for the given heartbeat.
+// Returns (nil, nil) if there is nothing to patch (lvd not found).
+// Returns (nil, err) on transient API errors — the caller should retry.
+//
+//	Get(lvd) error    → (nil, err)
+//	Get(lvd) 404      → (nil, nil)
+//	bad timestamp/ttl → (Unknown/Initializing, nil)
+//	age > TTL+grace   → (False/HeartbeatStale, nil)
+//	hash match        → (True/HashMatch, nil)
+//	transition grace  → (True/HashMatch, nil)
+//	hash mismatch     → (False/HashMismatch, nil)
+func (r *ValidatorController) validate(ctx context.Context, hb *v1alpha1.LibvirtDomainHeartbeat) (*metav1.Condition, error) {
+	now := time.Now()
+
+	// Fetch matching lvd first — if it doesn't exist there is nothing to patch.
+	var lvd v1alpha1.LibvirtDomain
+	if err := r.Get(ctx, k8stypes.NamespacedName{Name: hb.Name, Namespace: hb.Namespace}, &lvd); err != nil {
+		if client.IgnoreNotFound(err) != nil {
+			return nil, err
+		}
+		// lvd missing — nothing to patch; log and skip.
+		validatorLogger.Warn("validate: no matching LibvirtDomain", "name", hb.Name)
+		return nil, nil
+	}
+
+	// Check heartbeat freshness.
+	observed, err := time.Parse(time.RFC3339Nano, hb.Status.Observed)
+	if err != nil {
+		validatorLogger.Warn("validate: unparseable observed timestamp", "name", hb.Name, "err", err)
+		return &metav1.Condition{
+			Type:    v1alpha1.ConditionConsistent,
+			Status:  metav1.ConditionUnknown,
+			Reason:  v1alpha1.ReasonInitializing,
+			Message: "could not parse heartbeat observed timestamp",
+		}, nil
+	}
+	ttl, err := time.ParseDuration(hb.Status.TTL)
+	if err != nil {
+		validatorLogger.Warn("validate: unparseable TTL", "name", hb.Name, "err", err)
+		return &metav1.Condition{
+			Type:    v1alpha1.ConditionConsistent,
+			Status:  metav1.ConditionUnknown,
+			Reason:  v1alpha1.ReasonInitializing,
+			Message: "could not parse heartbeat TTL",
+		}, nil
+	}
+	if now.Sub(observed) > ttl+r.HeartbeatGrace {
+		validatorLogger.Info("validate: heartbeat stale", "name", hb.Name, "age", now.Sub(observed), "ttl", ttl)
+		return &metav1.Condition{
+			Type:    v1alpha1.ConditionConsistent,
+			Status:  metav1.ConditionFalse,
+			Reason:  v1alpha1.ReasonHeartbeatStale,
+			Message: "no heartbeat update within TTL + grace",
+		}, nil
+	}
+
+	// Compare XML hashes.
+	hbHash := hb.Status.XMLHash.Value
+	lvdHash := lvd.Status.XMLHash
+
+	if hbHash == lvdHash {
+		validatorLogger.Debug("validate: hash match", "name", hb.Name, "hash", hbHash)
+		return &metav1.Condition{
+			Type:    v1alpha1.ConditionConsistent,
+			Status:  metav1.ConditionTrue,
+			Reason:  v1alpha1.ReasonHashMatch,
+			Message: "LibvirtDomain XML hash matches heartbeat",
+		}, nil
+	}
+
+	// Check transition grace: heartbeat is in a post-step transition and lvd still
+	// has the previous hash — the domain write hasn't propagated yet.
+	if hb.Status.XMLHash.Step == "post" && hb.Status.XMLHash.PrevValue == lvdHash {
+		// observed is when the new hash was first seen — the start of the write-race
+		// window. prevObserved is the left edge of the old hash and is not used here.
+		hashObserved, err := time.Parse(time.RFC3339Nano, hb.Status.XMLHash.Observed)
+		if err == nil && now.Sub(hashObserved) < r.TransitionGrace {
+			validatorLogger.Debug("validate: hash match via transition grace", "name", hb.Name, "age", now.Sub(hashObserved))
+			return &metav1.Condition{
+				Type:    v1alpha1.ConditionConsistent,
+				Status:  metav1.ConditionTrue,
+				Reason:  v1alpha1.ReasonHashMatch,
+				Message: "hash mismatch within transition grace window; treating as consistent",
+			}, nil
+		}
+	}
+
+	validatorLogger.Info("validate: hash mismatch", "name", hb.Name, "hbHash", hbHash, "lvdHash", lvdHash)
+	return &metav1.Condition{
+		Type:    v1alpha1.ConditionConsistent,
+		Status:  metav1.ConditionFalse,
+		Reason:  v1alpha1.ReasonHashMismatch,
+		Message: "LibvirtDomain XML hash does not match heartbeat",
+	}, nil
+}
+
+// applyCondition patches only the conditions field of the named LibvirtDomain via SSA.
+func (r *ValidatorController) applyCondition(ctx context.Context, name, namespace string, condition metav1.Condition) error {
+	payload := &v1alpha1.LibvirtDomain{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: v1alpha1.GroupVersion.String(),
+			Kind:       crdmeta.LibvirtDomainKind(),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+		},
+		Status: v1alpha1.LibvirtDomainStatus{
+			Conditions: []metav1.Condition{condition},
+		},
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	// SSA on the status subresource via RawPatch: only the conditions field is
+	// managed by this field owner; the exporter's other status fields are unaffected.
+	// We only write one condition type (Consistent), so the single-entry list is
+	// complete for this field manager. If a second condition type is added here,
+	// the payload must retain the previously written condition to avoid SSA pruning it.
+	obj := &v1alpha1.LibvirtDomain{}
+	obj.Name = name
+	obj.Namespace = namespace
+	if err := r.SubResource("status").Patch(ctx, obj,
+		client.RawPatch(k8stypes.ApplyPatchType, data),
+		client.FieldOwner(validatorFieldOwner),
+		client.ForceOwnership,
+	); err != nil {
+		validatorLogger.Error("applyCondition: patch failed", "name", name, "err", err)
+		return err
+	}
+	return nil
 }
 
 // runStalenessChecker ticks at HeartbeatCheckInterval, lists all

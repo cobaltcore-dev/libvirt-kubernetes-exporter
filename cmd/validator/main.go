@@ -37,10 +37,12 @@ func main() {
 		logLevel               string
 		heartbeatCheckInterval time.Duration
 		heartbeatGrace         time.Duration
+		transitionGrace        time.Duration
 	)
 	flag.StringVar(&logLevel, "log-level", "info", "Log verbosity: debug, info, warn, or error")
 	flag.DurationVar(&heartbeatCheckInterval, "heartbeat-check-interval", 10*time.Second, "How often to scan for silent heartbeats")
 	flag.DurationVar(&heartbeatGrace, "heartbeat-grace", 5*time.Second, "Grace period added to each heartbeat TTL before declaring it stale")
+	flag.DurationVar(&transitionGrace, "transition-grace", 3*time.Second, "Window after an XML hash change during which a hash mismatch is tolerated")
 	flag.Parse()
 
 	logging.Setup(os.Stderr, logLevel)
@@ -70,6 +72,7 @@ func main() {
 		Client:                 mgr.GetClient(),
 		HeartbeatCheckInterval: heartbeatCheckInterval,
 		HeartbeatGrace:         heartbeatGrace,
+		TransitionGrace:        transitionGrace,
 	}).SetupWithManager(mgr); err != nil {
 		slog.Error("setup validator controller", "err", err)
 		os.Exit(1)

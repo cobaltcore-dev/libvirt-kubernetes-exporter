@@ -24,6 +24,10 @@ rules:
       - {{ include "libvirt-kubernetes-exporter.libvirtDomainHeartbeatResource" . | quote }}
       - {{ include "libvirt-kubernetes-exporter.libvirtDomainResource" . | quote }}
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["kvm.cloud.sap"]
+    resources:
+      - {{ printf "%s/status" (include "libvirt-kubernetes-exporter.libvirtDomainResource" .) | quote }}
+    verbs: ["patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -69,6 +73,7 @@ spec:
             - --log-level={{ .Values.config.logLevel }}
             - --heartbeat-check-interval={{ .Values.validator.heartbeatCheckInterval }}
             - --heartbeat-grace={{ .Values.validator.heartbeatGrace }}
+            - --transition-grace={{ .Values.validator.transitionGrace }}
           {{- if .Values.crdSuffix }}
           env:
             - name: CRD_SUFFIX
