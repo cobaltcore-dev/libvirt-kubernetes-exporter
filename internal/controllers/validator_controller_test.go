@@ -4,7 +4,6 @@
 package controllers
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -36,6 +35,14 @@ func heartbeatFixture(name string, observed time.Time, ttl time.Duration) *v1alp
 	}
 }
 
+func heartbeatList(hbs ...*v1alpha1.LibvirtDomainHeartbeat) v1alpha1.LibvirtDomainHeartbeatList {
+	items := make([]v1alpha1.LibvirtDomainHeartbeat, len(hbs))
+	for i, hb := range hbs {
+		items[i] = *hb
+	}
+	return v1alpha1.LibvirtDomainHeartbeatList{Items: items}
+}
+
 func newValidatorCtrl(hbs ...*v1alpha1.LibvirtDomainHeartbeat) *ValidatorController {
 	objs := make([]client.Object, len(hbs))
 	for i, hb := range hbs {
@@ -61,7 +68,7 @@ func TestEnqueueStale_StaleHeartbeatIsEnqueued(t *testing.T) {
 
 	ctrl := newValidatorCtrl(stale, fresh)
 	q := &fakeQueue{}
-	ctrl.enqueueStale(context.Background(), q, grace)
+	ctrl.enqueueStale(q, grace, heartbeatList(stale, fresh))
 
 	if len(q.items) != 1 {
 		t.Fatalf("expected 1 enqueued item, got %d", len(q.items))
@@ -80,7 +87,7 @@ func TestEnqueueStale_FreshHeartbeatNotEnqueued(t *testing.T) {
 
 	ctrl := newValidatorCtrl(fresh)
 	q := &fakeQueue{}
-	ctrl.enqueueStale(context.Background(), q, grace)
+	ctrl.enqueueStale(q, grace, heartbeatList(fresh))
 
 	if len(q.items) != 0 {
 		t.Fatalf("expected no enqueued items, got %d", len(q.items))
@@ -97,7 +104,7 @@ func TestEnqueueStale_ExactlyAtGraceBoundaryNotEnqueued(t *testing.T) {
 
 	ctrl := newValidatorCtrl(boundary)
 	q := &fakeQueue{}
-	ctrl.enqueueStale(context.Background(), q, grace)
+	ctrl.enqueueStale(q, grace, heartbeatList(boundary))
 
 	if len(q.items) != 0 {
 		t.Fatalf("expected no enqueued items at boundary, got %d", len(q.items))
@@ -118,7 +125,7 @@ func TestEnqueueStale_MultipleStaleEnqueued(t *testing.T) {
 
 	ctrl := newValidatorCtrl(hbs...)
 	q := &fakeQueue{}
-	ctrl.enqueueStale(context.Background(), q, grace)
+	ctrl.enqueueStale(q, grace, heartbeatList(hbs...))
 
 	if len(q.items) != 2 {
 		t.Fatalf("expected 2 enqueued items, got %d", len(q.items))

@@ -47,7 +47,11 @@ func (r *ValidatorController) Reconcile(ctx context.Context, req reconcile.Reque
 
 	var hb v1alpha1.LibvirtDomainHeartbeat
 	if err := r.Get(ctx, req.NamespacedName, &hb); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if client.IgnoreNotFound(err) != nil {
+			return ctrl.Result{}, err
+		}
+		// No lvdhb — check if the lvd is orphaned.
+		return ctrl.Result{}, r.reconcileOrphan(ctx, req)
 	}
 
 	condition, err := r.validate(ctx, &hb)
@@ -67,6 +71,28 @@ func (r *ValidatorController) Reconcile(ctx context.Context, req reconcile.Reque
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+// reconcileOrphan is called when a reconcile request has no matching lvdhb.
+// If the lvd exists it writes the Orphan condition; if neither exists it is a no-op.
+func (r *ValidatorController) reconcileOrphan(ctx context.Context, req reconcile.Request) error {
+	var lvd v1alpha1.LibvirtDomain
+	if err := r.Get(ctx, req.NamespacedName, &lvd); err != nil {
+		if client.IgnoreNotFound(err) != nil {
+			return err
+		}
+		validatorLogger.Debug("reconcile: neither lvd nor lvdhb found, skipping", "name", req.Name)
+		return nil
+	}
+	validatorLogger.Info("reconcile: lvd has no matching lvdhb, writing Orphan condition", "name", req.Name)
+	condition := metav1.Condition{
+		Type:               v1alpha1.ConditionConsistent,
+		Status:             metav1.ConditionFalse,
+		Reason:             v1alpha1.ReasonOrphan,
+		Message:            "LibvirtDomain has no matching LibvirtDomainHeartbeat",
+		ObservedGeneration: lvd.Generation,
+	}
+	return r.applyCondition(ctx, req.Name, lvd.Namespace, condition)
 }
 
 // validate derives the Consistent condition for the given heartbeat.
@@ -205,7 +231,8 @@ func (r *ValidatorController) applyCondition(ctx context.Context, name, namespac
 
 // runStalenessChecker ticks at HeartbeatCheckInterval, lists all
 // LibvirtDomainHeartbeat objects, and enqueues any whose observed timestamp
-// has exceeded their TTL + HeartbeatGrace.
+// has exceeded their TTL + HeartbeatGrace, and any LibvirtDomain with no
+// matching heartbeat.
 func (r *ValidatorController) runStalenessChecker(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
 	go func() {
 		ticker := time.NewTicker(r.HeartbeatCheckInterval)
@@ -216,7 +243,13 @@ func (r *ValidatorController) runStalenessChecker(ctx context.Context, q workque
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				r.enqueueStale(ctx, q, r.HeartbeatGrace)
+				var list v1alpha1.LibvirtDomainHeartbeatList
+				if err := r.List(ctx, &list); err != nil {
+					validatorLogger.Error("staleness check: list heartbeats failed", "err", err)
+					continue
+				}
+				r.enqueueStale(q, r.HeartbeatGrace, list)
+				r.enqueueOrphaned(ctx, q, list)
 			}
 		}
 	}()
@@ -228,13 +261,7 @@ type requestAdder interface {
 	Add(item reconcile.Request)
 }
 
-func (r *ValidatorController) enqueueStale(ctx context.Context, q requestAdder, grace time.Duration) {
-	var list v1alpha1.LibvirtDomainHeartbeatList
-	if err := r.List(ctx, &list); err != nil {
-		validatorLogger.Error("staleness check: list heartbeats failed", "err", err)
-		return
-	}
-
+func (r *ValidatorController) enqueueStale(q requestAdder, grace time.Duration, list v1alpha1.LibvirtDomainHeartbeatList) {
 	now := time.Now()
 
 	for _, hb := range list.Items {
@@ -255,6 +282,28 @@ func (r *ValidatorController) enqueueStale(ctx context.Context, q requestAdder, 
 				NamespacedName: k8stypes.NamespacedName{Name: hb.Name},
 			})
 			validatorLogger.Debug("staleness check: enqueuing stale heartbeat", "name", hb.Name)
+		}
+	}
+}
+
+func (r *ValidatorController) enqueueOrphaned(ctx context.Context, q requestAdder, heartbeats v1alpha1.LibvirtDomainHeartbeatList) {
+	hbNames := make(map[string]struct{}, len(heartbeats.Items))
+	for _, hb := range heartbeats.Items {
+		hbNames[hb.Name] = struct{}{}
+	}
+
+	var lvdList v1alpha1.LibvirtDomainList
+	if err := r.List(ctx, &lvdList); err != nil {
+		validatorLogger.Error("orphan check: list domains failed", "err", err)
+		return
+	}
+
+	for _, lvd := range lvdList.Items {
+		if _, ok := hbNames[lvd.Name]; !ok {
+			q.Add(reconcile.Request{
+				NamespacedName: k8stypes.NamespacedName{Name: lvd.Name},
+			})
+			validatorLogger.Debug("orphan check: enqueuing lvd with no matching lvdhb", "name", lvd.Name)
 		}
 	}
 }
