@@ -45,16 +45,26 @@ type ValidatorController struct {
 func (r *ValidatorController) Reconcile(ctx context.Context, req reconcile.Request) (ctrl.Result, error) {
 	validatorLogger.Debug("reconcile", "name", req.Name)
 
+	var lvd v1alpha1.LibvirtDomain
+	if err := r.Get(ctx, req.NamespacedName, &lvd); err != nil {
+		if client.IgnoreNotFound(err) != nil {
+			return ctrl.Result{}, err
+		}
+		// lvd not found — nothing to write a condition on.
+		validatorLogger.Debug("reconcile: no matching LibvirtDomain, skipping", "name", req.Name)
+		return ctrl.Result{}, nil
+	}
+
 	var hb v1alpha1.LibvirtDomainHeartbeat
 	if err := r.Get(ctx, req.NamespacedName, &hb); err != nil {
 		if client.IgnoreNotFound(err) != nil {
 			return ctrl.Result{}, err
 		}
-		// No lvdhb — check if the lvd is orphaned.
-		return ctrl.Result{}, r.reconcileOrphan(ctx, req)
+		// lvd exists but no lvdhb — orphaned.
+		return ctrl.Result{}, r.reconcileOrphan(ctx, &lvd)
 	}
 
-	condition, err := r.validate(ctx, &hb)
+	condition, err := r.validate(&hb, &lvd)
 	if err != nil {
 		validatorLogger.Error("reconcile: validation failed", "name", req.Name, "err", err)
 		return ctrl.Result{}, err
@@ -64,6 +74,7 @@ func (r *ValidatorController) Reconcile(ctx context.Context, req reconcile.Reque
 		return ctrl.Result{}, nil
 	}
 	condition.ObservedGeneration = hb.Generation
+	condition.LastTransitionTime = transitionTime(condition.Status, lvd.Status.Conditions)
 
 	// SSA is idempotent — the API server treats an unchanged payload as a no-op,
 	// so no diffing is needed before patching.
@@ -73,52 +84,45 @@ func (r *ValidatorController) Reconcile(ctx context.Context, req reconcile.Reque
 	return ctrl.Result{}, nil
 }
 
-// reconcileOrphan is called when a reconcile request has no matching lvdhb.
-// If the lvd exists it writes the Orphan condition; if neither exists it is a no-op.
-func (r *ValidatorController) reconcileOrphan(ctx context.Context, req reconcile.Request) error {
-	var lvd v1alpha1.LibvirtDomain
-	if err := r.Get(ctx, req.NamespacedName, &lvd); err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			return err
-		}
-		validatorLogger.Debug("reconcile: neither lvd nor lvdhb found, skipping", "name", req.Name)
-		return nil
-	}
-	validatorLogger.Info("reconcile: lvd has no matching lvdhb, writing Orphan condition", "name", req.Name)
+// reconcileOrphan writes the Orphan condition when the lvd has no matching lvdhb.
+func (r *ValidatorController) reconcileOrphan(ctx context.Context, lvd *v1alpha1.LibvirtDomain) error {
+	validatorLogger.Info("reconcile: lvd has no matching lvdhb, writing Orphan condition", "name", lvd.Name)
 	condition := metav1.Condition{
 		Type:               v1alpha1.ConditionConsistent,
 		Status:             metav1.ConditionFalse,
 		Reason:             v1alpha1.ReasonOrphan,
 		Message:            "LibvirtDomain has no matching LibvirtDomainHeartbeat",
 		ObservedGeneration: lvd.Generation,
+		LastTransitionTime: transitionTime(metav1.ConditionFalse, lvd.Status.Conditions),
 	}
-	return r.applyCondition(ctx, req.Name, lvd.Namespace, condition)
+	return r.applyCondition(ctx, lvd.Name, lvd.Namespace, condition)
+}
+
+// transitionTime returns the existing LastTransitionTime for the Consistent
+// condition if its status matches newStatus, or metav1.Now() if it changed.
+// This ensures SSA sends a stable timestamp on each tick when nothing changed.
+func transitionTime(newStatus metav1.ConditionStatus, existing []metav1.Condition) metav1.Time {
+	for _, c := range existing {
+		if c.Type == v1alpha1.ConditionConsistent {
+			if c.Status == newStatus {
+				return c.LastTransitionTime
+			}
+			return metav1.Now()
+		}
+	}
+	return metav1.Now()
 }
 
 // validate derives the Consistent condition for the given heartbeat.
-// Returns (nil, nil) if there is nothing to patch (lvd not found).
-// Returns (nil, err) on transient API errors — the caller should retry.
+// Returns (nil, nil) on transient API errors — the caller should retry.
 //
-//	Get(lvd) error    → (nil, err)
-//	Get(lvd) 404      → (nil, nil)
 //	bad timestamp/ttl → (Unknown/Initializing, nil)
 //	age > TTL+grace   → (False/HeartbeatStale, nil)
 //	hash match        → (True/HashMatch, nil)
 //	transition grace  → (True/HashMatch, nil)
 //	hash mismatch     → (False/HashMismatch, nil)
-func (r *ValidatorController) validate(ctx context.Context, hb *v1alpha1.LibvirtDomainHeartbeat) (*metav1.Condition, error) {
+func (r *ValidatorController) validate(hb *v1alpha1.LibvirtDomainHeartbeat, lvd *v1alpha1.LibvirtDomain) (*metav1.Condition, error) {
 	now := time.Now()
-
-	// Fetch matching lvd first — if it doesn't exist there is nothing to patch.
-	var lvd v1alpha1.LibvirtDomain
-	if err := r.Get(ctx, k8stypes.NamespacedName{Name: hb.Name, Namespace: hb.Namespace}, &lvd); err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			return nil, err
-		}
-		// lvd missing — nothing to patch; log and skip.
-		validatorLogger.Warn("validate: no matching LibvirtDomain", "name", hb.Name)
-		return nil, nil
-	}
 
 	// Check heartbeat freshness.
 	observed, err := time.Parse(time.RFC3339Nano, hb.Status.Observed)
@@ -193,17 +197,15 @@ func (r *ValidatorController) validate(ctx context.Context, hb *v1alpha1.Libvirt
 
 // applyCondition patches only the conditions field of the named LibvirtDomain via SSA.
 func (r *ValidatorController) applyCondition(ctx context.Context, name, namespace string, condition metav1.Condition) error {
-	payload := &v1alpha1.LibvirtDomain{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: v1alpha1.GroupVersion.String(),
-			Kind:       crdmeta.LibvirtDomainKind(),
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
-		Status: v1alpha1.LibvirtDomainStatus{
-			Conditions: []metav1.Condition{condition},
+	// Build a minimal SSA payload containing only the fields this field owner manages.
+	// Using the full LibvirtDomain struct would serialize zero-value required fields
+	// (uuid, name, host, state) and claim ownership of them, conflicting with the exporter.
+	payload := map[string]any{
+		"apiVersion": v1alpha1.GroupVersion.String(),
+		"kind":       crdmeta.LibvirtDomainKind(),
+		"metadata":   map[string]any{"name": name, "namespace": namespace},
+		"status": map[string]any{
+			"conditions": []any{condition},
 		},
 	}
 	data, err := json.Marshal(payload)

@@ -212,6 +212,9 @@ func (r *DriftDetectionController) Reconcile(ctx context.Context, req ctrl.Reque
 
 	driftLogger.Warn("drift detected, correcting", "name", req.Name, "uuid", uuid)
 	statusPatch := client.MergeFrom(domain.DeepCopy())
+	// Preserve conditions written by other field owners (e.g. the validator).
+	// This would not be needed if the exporter used SSA for status fields.
+	expected.Status.Conditions = domain.Status.Conditions
 	domain.Status = expected.Status
 	if err := r.Status().Patch(ctx, &domain, statusPatch); err != nil {
 		return ctrl.Result{}, err

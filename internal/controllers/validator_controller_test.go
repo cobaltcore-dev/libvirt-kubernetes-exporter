@@ -100,7 +100,7 @@ func TestEnqueueStale_ExactlyAtGraceBoundaryNotEnqueued(t *testing.T) {
 	grace := 2 * time.Second
 
 	// observed just inside the boundary (1ms before expiry) — must not be enqueued
-	boundary := heartbeatFixture("host-uuid-1", now.Add(-(ttl+grace-time.Millisecond)), ttl)
+	boundary := heartbeatFixture("host-uuid-1", now.Add(-(ttl + grace - time.Millisecond)), ttl)
 
 	ctrl := newValidatorCtrl(boundary)
 	q := &fakeQueue{}
