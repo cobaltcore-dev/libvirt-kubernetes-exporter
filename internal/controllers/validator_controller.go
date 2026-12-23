@@ -64,7 +64,7 @@ func (r *ValidatorController) Reconcile(ctx context.Context, req reconcile.Reque
 		return ctrl.Result{}, r.reconcileOrphan(ctx, &lvd)
 	}
 
-	condition, err := r.validate(&hb, &lvd)
+	condition, requeueAfter, err := r.validate(&hb, &lvd)
 	if err != nil {
 		validatorLogger.Error("reconcile: validation failed", "name", req.Name, "err", err)
 		return ctrl.Result{}, err
@@ -81,7 +81,9 @@ func (r *ValidatorController) Reconcile(ctx context.Context, req reconcile.Reque
 	if err := r.applyCondition(ctx, req.Name, hb.Namespace, *condition); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{}, nil
+	// requeueAfter is non-zero when we're inside a transition grace window; requeue
+	// at the exact moment it expires so we re-evaluate and can flip to Inconsistent.
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 // reconcileOrphan writes the Orphan condition when the lvd has no matching lvdhb.
@@ -114,14 +116,16 @@ func transitionTime(newStatus metav1.ConditionStatus, existing []metav1.Conditio
 }
 
 // validate derives the Consistent condition for the given heartbeat.
-// Returns (nil, nil) on transient API errors — the caller should retry.
+// Returns (nil, 0, nil) on transient API errors — the caller should retry.
+// The second return value is non-zero only inside a transition grace window;
+// the caller should requeue after that duration so we re-evaluate when it expires.
 //
-//	bad timestamp/ttl → (Unknown/Initializing, nil)
-//	age > TTL+grace   → (False/HeartbeatStale, nil)
-//	hash match        → (True/HashMatch, nil)
-//	transition grace  → (True/HashMatch, nil)
-//	hash mismatch     → (False/HashMismatch, nil)
-func (r *ValidatorController) validate(hb *v1alpha1.LibvirtDomainHeartbeat, lvd *v1alpha1.LibvirtDomain) (*metav1.Condition, error) {
+//	bad timestamp/ttl → (Unknown/Initializing, 0, nil)
+//	age > TTL+grace   → (False/HeartbeatStale, 0, nil)
+//	hash match        → (True/HashMatch, 0, nil)
+//	transition grace  → (True/HashMatch, remaining, nil)
+//	hash mismatch     → (False/HashMismatch, 0, nil)
+func (r *ValidatorController) validate(hb *v1alpha1.LibvirtDomainHeartbeat, lvd *v1alpha1.LibvirtDomain) (*metav1.Condition, time.Duration, error) {
 	now := time.Now()
 
 	// Check heartbeat freshness.
@@ -133,7 +137,7 @@ func (r *ValidatorController) validate(hb *v1alpha1.LibvirtDomainHeartbeat, lvd 
 			Status:  metav1.ConditionUnknown,
 			Reason:  v1alpha1.ReasonInitializing,
 			Message: "could not parse heartbeat observed timestamp",
-		}, nil
+		}, 0, nil
 	}
 	ttl, err := time.ParseDuration(hb.Status.TTL)
 	if err != nil {
@@ -143,7 +147,7 @@ func (r *ValidatorController) validate(hb *v1alpha1.LibvirtDomainHeartbeat, lvd 
 			Status:  metav1.ConditionUnknown,
 			Reason:  v1alpha1.ReasonInitializing,
 			Message: "could not parse heartbeat TTL",
-		}, nil
+		}, 0, nil
 	}
 	if now.Sub(observed) > ttl+r.HeartbeatGrace {
 		validatorLogger.Info("validate: heartbeat stale", "name", hb.Name, "age", now.Sub(observed), "ttl", ttl)
@@ -152,7 +156,7 @@ func (r *ValidatorController) validate(hb *v1alpha1.LibvirtDomainHeartbeat, lvd 
 			Status:  metav1.ConditionFalse,
 			Reason:  v1alpha1.ReasonHeartbeatStale,
 			Message: "no heartbeat update within TTL + grace",
-		}, nil
+		}, 0, nil
 	}
 
 	// Compare XML hashes.
@@ -166,7 +170,7 @@ func (r *ValidatorController) validate(hb *v1alpha1.LibvirtDomainHeartbeat, lvd 
 			Status:  metav1.ConditionTrue,
 			Reason:  v1alpha1.ReasonHashMatch,
 			Message: "LibvirtDomain XML hash matches heartbeat",
-		}, nil
+		}, 0, nil
 	}
 
 	// Check transition grace: heartbeat is in a post-step transition and lvd still
@@ -175,14 +179,17 @@ func (r *ValidatorController) validate(hb *v1alpha1.LibvirtDomainHeartbeat, lvd 
 		// observed is when the new hash was first seen — the start of the write-race
 		// window. prevObserved is the left edge of the old hash and is not used here.
 		hashObserved, err := time.Parse(time.RFC3339Nano, hb.Status.XMLHash.Observed)
-		if err == nil && now.Sub(hashObserved) < r.TransitionGrace {
-			validatorLogger.Debug("validate: hash match via transition grace", "name", hb.Name, "age", now.Sub(hashObserved))
-			return &metav1.Condition{
-				Type:    v1alpha1.ConditionConsistent,
-				Status:  metav1.ConditionTrue,
-				Reason:  v1alpha1.ReasonHashMatch,
-				Message: "hash mismatch within transition grace window; treating as consistent",
-			}, nil
+		if err == nil {
+			remaining := r.TransitionGrace - now.Sub(hashObserved)
+			if remaining > 0 {
+				validatorLogger.Debug("validate: hash match via transition grace", "name", hb.Name, "age", now.Sub(hashObserved), "remaining", remaining)
+				return &metav1.Condition{
+					Type:    v1alpha1.ConditionConsistent,
+					Status:  metav1.ConditionTrue,
+					Reason:  v1alpha1.ReasonHashMatch,
+					Message: "hash mismatch within transition grace window; treating as consistent",
+				}, remaining, nil
+			}
 		}
 	}
 
@@ -192,7 +199,7 @@ func (r *ValidatorController) validate(hb *v1alpha1.LibvirtDomainHeartbeat, lvd 
 		Status:  metav1.ConditionFalse,
 		Reason:  v1alpha1.ReasonHashMismatch,
 		Message: "LibvirtDomain XML hash does not match heartbeat",
-	}, nil
+	}, 0, nil
 }
 
 // applyCondition patches only the conditions field of the named LibvirtDomain via SSA.

@@ -168,7 +168,7 @@ func TestValidate_HashMatch(t *testing.T) {
 	lvd := lvdFixture("abc123")
 	ctrl := validatorForValidate()
 
-	c, err := ctrl.validate(hb, lvd)
+	c, _, err := ctrl.validate(hb, lvd)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestValidate_HashMismatch(t *testing.T) {
 	lvd := lvdFixture("zzz999")
 	ctrl := validatorForValidate()
 
-	c, err := ctrl.validate(hb, lvd)
+	c, _, err := ctrl.validate(hb, lvd)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestValidate_HeartbeatStale(t *testing.T) {
 	lvd := lvdFixture("abc123")
 	ctrl := &ValidatorController{HeartbeatGrace: grace, TransitionGrace: 3 * time.Second}
 
-	c, err := ctrl.validate(hb, lvd)
+	c, _, err := ctrl.validate(hb, lvd)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestValidate_BadObservedTimestamp(t *testing.T) {
 	lvd := lvdFixture("abc123")
 	ctrl := validatorForValidate()
 
-	c, err := ctrl.validate(hb, lvd)
+	c, _, err := ctrl.validate(hb, lvd)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestValidate_BadTTL(t *testing.T) {
 	lvd := lvdFixture("abc123")
 	ctrl := validatorForValidate()
 
-	c, err := ctrl.validate(hb, lvd)
+	c, _, err := ctrl.validate(hb, lvd)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -259,12 +259,15 @@ func TestValidate_TransitionGrace_WithinWindow(t *testing.T) {
 	lvd := lvdFixture("oldHash") // lvd still has the old hash
 	ctrl := validatorForValidate()
 
-	c, err := ctrl.validate(hb, lvd)
+	c, remaining, err := ctrl.validate(hb, lvd)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if c.Status != metav1.ConditionTrue || c.Reason != v1alpha1.ReasonHashMatch {
 		t.Errorf("expected True/HashMatch (via transition grace), got %s/%s", c.Status, c.Reason)
+	}
+	if remaining <= 0 {
+		t.Errorf("expected positive remaining grace, got %v", remaining)
 	}
 }
 
@@ -285,7 +288,7 @@ func TestValidate_TransitionGrace_ExpiredWindow(t *testing.T) {
 	lvd := lvdFixture("oldHash")
 	ctrl := validatorForValidate()
 
-	c, err := ctrl.validate(hb, lvd)
+	c, _, err := ctrl.validate(hb, lvd)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
