@@ -56,6 +56,35 @@ func newValidatorCtrl(hbs ...*v1alpha1.LibvirtDomainHeartbeat) *ValidatorControl
 	}
 }
 
+func freshHB(hash string, ttl, age time.Duration) *v1alpha1.LibvirtDomainHeartbeat {
+	now := time.Now()
+	return &v1alpha1.LibvirtDomainHeartbeat{
+		ObjectMeta: metav1.ObjectMeta{Name: "host-uuid"},
+		Status: v1alpha1.HeartbeatStatus{
+			Observed: now.Add(-age).UTC().Format(time.RFC3339Nano),
+			TTL:      ttl.String(),
+			XMLHash: v1alpha1.ObservationRecord{
+				Value:    hash,
+				Observed: now.Add(-age).UTC().Format(time.RFC3339Nano),
+			},
+		},
+	}
+}
+
+func lvdFixture(hash string) *v1alpha1.LibvirtDomain {
+	return &v1alpha1.LibvirtDomain{
+		ObjectMeta: metav1.ObjectMeta{Name: "host-uuid"},
+		Status:     v1alpha1.LibvirtDomainStatus{XMLHash: hash},
+	}
+}
+
+func validatorForValidate() *ValidatorController {
+	return &ValidatorController{
+		HeartbeatGrace:  2 * time.Second,
+		TransitionGrace: 3 * time.Second,
+	}
+}
+
 // -- tests --------------------------------------------------------------------
 
 func TestEnqueueStale_StaleHeartbeatIsEnqueued(t *testing.T) {
@@ -129,5 +158,176 @@ func TestEnqueueStale_MultipleStaleEnqueued(t *testing.T) {
 
 	if len(q.items) != 2 {
 		t.Fatalf("expected 2 enqueued items, got %d", len(q.items))
+	}
+}
+
+// -- validate tests -----------------------------------------------------------
+
+func TestValidate_HashMatch(t *testing.T) {
+	hb := freshHB("abc123", 10*time.Second, time.Second)
+	lvd := lvdFixture("abc123")
+	ctrl := validatorForValidate()
+
+	c, err := ctrl.validate(hb, lvd)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.Status != metav1.ConditionTrue || c.Reason != v1alpha1.ReasonHashMatch {
+		t.Errorf("expected True/HashMatch, got %s/%s", c.Status, c.Reason)
+	}
+}
+
+func TestValidate_HashMismatch(t *testing.T) {
+	hb := freshHB("abc123", 10*time.Second, time.Second)
+	lvd := lvdFixture("zzz999")
+	ctrl := validatorForValidate()
+
+	c, err := ctrl.validate(hb, lvd)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.Status != metav1.ConditionFalse || c.Reason != v1alpha1.ReasonHashMismatch {
+		t.Errorf("expected False/HashMismatch, got %s/%s", c.Status, c.Reason)
+	}
+}
+
+func TestValidate_HeartbeatStale(t *testing.T) {
+	ttl := 10 * time.Second
+	grace := 2 * time.Second
+	hb := freshHB("abc123", ttl, ttl+grace+time.Second) // age exceeds TTL+grace
+	lvd := lvdFixture("abc123")
+	ctrl := &ValidatorController{HeartbeatGrace: grace, TransitionGrace: 3 * time.Second}
+
+	c, err := ctrl.validate(hb, lvd)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.Status != metav1.ConditionFalse || c.Reason != v1alpha1.ReasonHeartbeatStale {
+		t.Errorf("expected False/HeartbeatStale, got %s/%s", c.Status, c.Reason)
+	}
+}
+
+func TestValidate_BadObservedTimestamp(t *testing.T) {
+	hb := &v1alpha1.LibvirtDomainHeartbeat{
+		Status: v1alpha1.HeartbeatStatus{Observed: "not-a-time", TTL: "10s"},
+	}
+	lvd := lvdFixture("abc123")
+	ctrl := validatorForValidate()
+
+	c, err := ctrl.validate(hb, lvd)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.Status != metav1.ConditionUnknown || c.Reason != v1alpha1.ReasonInitializing {
+		t.Errorf("expected Unknown/Initializing, got %s/%s", c.Status, c.Reason)
+	}
+}
+
+func TestValidate_BadTTL(t *testing.T) {
+	hb := &v1alpha1.LibvirtDomainHeartbeat{
+		Status: v1alpha1.HeartbeatStatus{
+			Observed: time.Now().UTC().Format(time.RFC3339Nano),
+			TTL:      "not-a-duration",
+		},
+	}
+	lvd := lvdFixture("abc123")
+	ctrl := validatorForValidate()
+
+	c, err := ctrl.validate(hb, lvd)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.Status != metav1.ConditionUnknown || c.Reason != v1alpha1.ReasonInitializing {
+		t.Errorf("expected Unknown/Initializing, got %s/%s", c.Status, c.Reason)
+	}
+}
+
+func TestValidate_TransitionGrace_WithinWindow(t *testing.T) {
+	now := time.Now()
+	hb := &v1alpha1.LibvirtDomainHeartbeat{
+		Status: v1alpha1.HeartbeatStatus{
+			Observed: now.Add(-time.Second).UTC().Format(time.RFC3339Nano),
+			TTL:      "30s",
+			XMLHash: v1alpha1.ObservationRecord{
+				Value:     "newHash",
+				PrevValue: "oldHash",
+				Step:      "post",
+				Observed:  now.Add(-time.Second).UTC().Format(time.RFC3339Nano), // 1s ago — within 3s grace
+			},
+		},
+	}
+	lvd := lvdFixture("oldHash") // lvd still has the old hash
+	ctrl := validatorForValidate()
+
+	c, err := ctrl.validate(hb, lvd)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.Status != metav1.ConditionTrue || c.Reason != v1alpha1.ReasonHashMatch {
+		t.Errorf("expected True/HashMatch (via transition grace), got %s/%s", c.Status, c.Reason)
+	}
+}
+
+func TestValidate_TransitionGrace_ExpiredWindow(t *testing.T) {
+	now := time.Now()
+	hb := &v1alpha1.LibvirtDomainHeartbeat{
+		Status: v1alpha1.HeartbeatStatus{
+			Observed: now.Add(-time.Second).UTC().Format(time.RFC3339Nano),
+			TTL:      "30s",
+			XMLHash: v1alpha1.ObservationRecord{
+				Value:     "newHash",
+				PrevValue: "oldHash",
+				Step:      "post",
+				Observed:  now.Add(-10 * time.Second).UTC().Format(time.RFC3339Nano), // 10s ago — outside 3s grace
+			},
+		},
+	}
+	lvd := lvdFixture("oldHash")
+	ctrl := validatorForValidate()
+
+	c, err := ctrl.validate(hb, lvd)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.Status != metav1.ConditionFalse || c.Reason != v1alpha1.ReasonHashMismatch {
+		t.Errorf("expected False/HashMismatch (grace expired), got %s/%s", c.Status, c.Reason)
+	}
+}
+
+// -- transitionTime tests -----------------------------------------------------
+
+func TestTransitionTime_PreservesTimestampWhenStatusUnchanged(t *testing.T) {
+	existing := metav1.NewTime(time.Now().Add(-5 * time.Minute))
+	conditions := []metav1.Condition{{
+		Type:               v1alpha1.ConditionConsistent,
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: existing,
+	}}
+
+	got := transitionTime(metav1.ConditionTrue, conditions)
+	if !got.Equal(&existing) {
+		t.Errorf("expected existing timestamp to be preserved, got %v", got)
+	}
+}
+
+func TestTransitionTime_StampsNewTimeOnStatusChange(t *testing.T) {
+	before := time.Now()
+	conditions := []metav1.Condition{{
+		Type:               v1alpha1.ConditionConsistent,
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(before.Add(-5 * time.Minute)),
+	}}
+
+	got := transitionTime(metav1.ConditionFalse, conditions)
+	if !got.After(before.Add(-time.Second)) {
+		t.Errorf("expected a fresh timestamp, got %v", got)
+	}
+}
+
+func TestTransitionTime_StampsNewTimeWhenNoExistingCondition(t *testing.T) {
+	before := time.Now()
+	got := transitionTime(metav1.ConditionTrue, nil)
+	if !got.After(before.Add(-time.Second)) {
+		t.Errorf("expected a fresh timestamp, got %v", got)
 	}
 }
