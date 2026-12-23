@@ -55,6 +55,8 @@ var (
 // +kubebuilder:printcolumn:name="User",type=string,JSONPath=`.status.novaMetadata.user`
 // +kubebuilder:printcolumn:name="LastChanged",type=date,JSONPath=`.status.lastChanged`,priority=1
 // +kubebuilder:printcolumn:name="DeletedAt",type=string,JSONPath=`.status.deletedAt`,priority=1
+// +kubebuilder:printcolumn:name="Consistent",type=string,JSONPath=`.status.conditions[?(@.type=='Consistent')].status`
+// +kubebuilder:printcolumn:name="ConsistentReason",type=string,JSONPath=`.status.conditions[?(@.type=='Consistent')].reason`,priority=1
 // +kubebuilder:printcolumn:name="PotentiallyCorrupted",type=boolean,JSONPath=`.status.potentiallyCorrupted`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
@@ -88,7 +90,23 @@ type LibvirtDomainStatus struct {
 	PotentiallyCorrupted bool   `json:"potentiallyCorrupted,omitempty"` // set by drift controller when CRD exists but the operator has no tracked domain
 	// +kubebuilder:validation:Optional
 	Migration *MigrationStatus `json:"migration,omitempty"` // current migration job; absent when no migration is observed
+	// +kubebuilder:validation:Optional
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"` // standard status conditions; see ConditionConsistent
 }
+
+// ConditionConsistent is the type name for the validator's consistency condition on LibvirtDomain.
+const ConditionConsistent = "Consistent"
+
+// Reasons for the Consistent condition.
+const (
+	ReasonHashMatch      = "HashMatch"      // hashes match, or mismatch within transition grace
+	ReasonHashMismatch   = "HashMismatch"   // hashes differ outside the transition grace window
+	ReasonHeartbeatStale = "HeartbeatStale" // no heartbeat update within TTL + grace
+	ReasonOrphan         = "Orphan"         // lvd exists but no matching lvdhb found
+	ReasonInitializing   = "Initializing"   // validator has not yet checked, or parse error
+)
 
 // MigrationStatus is the CRD representation of a domain's migration job.
 type MigrationStatus struct {

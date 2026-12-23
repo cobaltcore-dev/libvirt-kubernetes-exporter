@@ -14,10 +14,15 @@ When something goes wrong with a VM, the most reliable answer has always been to
         OP[Operator]
         HB[LibvirtDomainHeartbeat<br>per VM · high frequency]
         D[LibvirtDomain<br>per VM · on change]
+        VA[Validator]
 
         LV -->|polls + events| OP
         OP -->|freshness proof| HB
         OP -->|state · config · metadata| D
+        VA -->|watches and polls| HB
+        VA -->|watches and polls| D
+        VA -->|ticker| VA
+        VA -->|Consistent condition| D
 ```
 
 ## Quick Start
@@ -51,6 +56,7 @@ Tilt starts a fake libvirt on your machine, builds and loads the operator into k
 - **Handles disappearing VMs** — extended states (`unknown`, `hanging`, `gone`) cover failure modes that libvirt's own state codes don't: socket failures, timeouts, and VMs that were observed and then vanished
 - **Migration detection** — detects active live migrations and records whether the host is the source or destination, so you can tell at a glance which VMs are in flight
 - **Nova metadata as labels** — project, user, flavor, and instance name are surfaced as Kubernetes labels for easy filtering with `kubectl`
+- **Consistency checks** — a separate validator operator cross-checks each domain's heartbeat against its data CRD and writes a `Consistent` condition, so consumers get a single ready-to-use freshness signal without reimplementing staleness logic
 
 ## Documentation
 

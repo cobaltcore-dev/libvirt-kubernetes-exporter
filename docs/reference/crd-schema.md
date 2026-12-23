@@ -182,6 +182,22 @@ On the first observation there is no known previous value, so the CRD projection
 reports `prevValue: "unknown"`, `step: "pre"`, and anchors `prevQueried`,
 `prevObserved`, and `prevSrc` to the first known sample.
 
+## `LibvirtDomain` conditions
+
+The `status.conditions` field is written by the validator operator
+([ADR 0042](../decisions/0042-validator-operator.md),
+[validator reference](validator.md)); the exporter does not touch it.
+
+One condition type is defined: `Consistent`. Possible values:
+
+| Status | Reason | Set when |
+|--------|--------|---------|
+| `Unknown` | `Initializing` | Heartbeat timestamp or TTL unparseable |
+| `False` | `HeartbeatStale` | Age > `TTL + HeartbeatGrace` |
+| `True` | `HashMatch` | `lvd.status.xmlHash == hb.status.xmlHash.value` |
+| `False` | `HashMismatch` | Hashes differ and transition grace has expired |
+| `False` | `Orphan` | No matching `LibvirtDomainHeartbeat` exists |
+
 ## `LibvirtState` values (`pkg/types/domain.go`)
 
 Standard libvirt: `0 nostate`, `1 running`, `2 blocked`, `3 paused`,

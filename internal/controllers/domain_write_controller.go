@@ -87,6 +87,9 @@ func (r *DomainWriteController) writeDomain(ctx context.Context, domain *types.D
 	labels := crd.Labels
 	result, err := controllerutil.CreateOrPatch(ctx, r.Client, crd, func() error {
 		crd.Labels = labels
+		// Preserve conditions written by other field owners (e.g. the validator).
+		// This would not be needed if the exporter used SSA for status fields.
+		status.Conditions = crd.Status.Conditions
 		crd.Status = status
 		return nil
 	})

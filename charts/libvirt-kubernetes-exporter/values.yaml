@@ -67,3 +67,27 @@ affinity: {}
 
 podAnnotations: {}
 podLabels: {}
+
+validator:
+  enabled: true
+  replicaCount: 3
+  leaderElect: true
+  image:
+    # repository must be set at install time when validator is enabled
+    repository: ""
+    # Defaults to .Chart.AppVersion when empty
+    tag: ""
+    pullPolicy: IfNotPresent
+  # How often to scan all heartbeats for silence (should be well below the heartbeat TTL)
+  heartbeatCheckInterval: 10s
+  # Grace period added to each heartbeat's TTL before declaring it stale
+  heartbeatGrace: 2s
+  # Window after an XML hash change during which a hash mismatch is tolerated (write-race window)
+  transitionGrace: 3s
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi

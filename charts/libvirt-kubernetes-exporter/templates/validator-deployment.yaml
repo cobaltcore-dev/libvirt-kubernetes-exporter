@@ -1,0 +1,88 @@
+# SPDX-FileCopyrightText: 2026 cobaltcore-dev contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+{{- if .Values.validator.enabled }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "libvirt-kubernetes-exporter.fullname" . }}-validator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "libvirt-kubernetes-exporter.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "libvirt-kubernetes-exporter.clusterScopedName" . }}-validator
+  labels:
+    {{- include "libvirt-kubernetes-exporter.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["kvm.cloud.sap"]
+    resources:
+      - {{ include "libvirt-kubernetes-exporter.libvirtDomainHeartbeatResource" . | quote }}
+      - {{ include "libvirt-kubernetes-exporter.libvirtDomainResource" . | quote }}
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kvm.cloud.sap"]
+    resources:
+      - {{ printf "%s/status" (include "libvirt-kubernetes-exporter.libvirtDomainResource" .) | quote }}
+    verbs: ["patch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "libvirt-kubernetes-exporter.clusterScopedName" . }}-validator
+  labels:
+    {{- include "libvirt-kubernetes-exporter.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "libvirt-kubernetes-exporter.fullname" . }}-validator
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "libvirt-kubernetes-exporter.clusterScopedName" . }}-validator
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "libvirt-kubernetes-exporter.fullname" . }}-validator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "libvirt-kubernetes-exporter.labels" . | nindent 4 }}
+    app.kubernetes.io/component: validator
+spec:
+  replicas: {{ .Values.validator.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "libvirt-kubernetes-exporter.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: validator
+  template:
+    metadata:
+      labels:
+        {{- include "libvirt-kubernetes-exporter.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: validator
+    spec:
+      serviceAccountName: {{ include "libvirt-kubernetes-exporter.fullname" . }}-validator
+      containers:
+        - name: validator
+          image: "{{ .Values.validator.image.repository }}:{{ .Values.validator.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.validator.image.pullPolicy }}
+          args:
+            - --log-level={{ .Values.config.logLevel }}
+            - --heartbeat-check-interval={{ .Values.validator.heartbeatCheckInterval }}
+            - --heartbeat-grace={{ .Values.validator.heartbeatGrace }}
+            - --transition-grace={{ .Values.validator.transitionGrace }}
+            - --leader-elect={{ .Values.validator.leaderElect }}
+          {{- if .Values.crdSuffix }}
+          env:
+            - name: CRD_SUFFIX
+              value: {{ .Values.crdSuffix | quote }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.validator.resources | nindent 12 }}
+{{- end }}
