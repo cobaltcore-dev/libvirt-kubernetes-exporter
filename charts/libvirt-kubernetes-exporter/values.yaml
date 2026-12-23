@@ -70,6 +70,8 @@ podLabels: {}
 
 validator:
   enabled: true
+  replicaCount: 3
+  leaderElect: true
   image:
     # repository must be set at install time when validator is enabled
     repository: ""

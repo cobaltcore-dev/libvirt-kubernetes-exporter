@@ -38,11 +38,13 @@ func main() {
 		heartbeatCheckInterval time.Duration
 		heartbeatGrace         time.Duration
 		transitionGrace        time.Duration
+		leaderElect            bool
 	)
 	flag.StringVar(&logLevel, "log-level", "info", "Log verbosity: debug, info, warn, or error")
 	flag.DurationVar(&heartbeatCheckInterval, "heartbeat-check-interval", 10*time.Second, "How often to scan for silent heartbeats")
 	flag.DurationVar(&heartbeatGrace, "heartbeat-grace", 5*time.Second, "Grace period added to each heartbeat TTL before declaring it stale")
 	flag.DurationVar(&transitionGrace, "transition-grace", 3*time.Second, "Window after an XML hash change during which a hash mismatch is tolerated")
+	flag.BoolVar(&leaderElect, "leader-elect", false, "Enable leader election for HA deployments")
 	flag.Parse()
 
 	logging.Setup(os.Stderr, logLevel)
@@ -62,6 +64,8 @@ func main() {
 		Metrics: metricsserver.Options{
 			BindAddress: "0",
 		},
+		LeaderElection:   leaderElect,
+		LeaderElectionID: "libvirt-kubernetes-validator",
 	})
 	if err != nil {
 		slog.Error("create manager", "err", err)
